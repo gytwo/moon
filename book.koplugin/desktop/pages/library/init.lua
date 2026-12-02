@@ -207,7 +207,8 @@ function Library:openGroup(value)
     if value == "" then
         self.filter[g.flag] = true
     else
-        self.filter[g.key] = value
+        -- 分类 / 系列是多选字段（数组），点进分组相当于只勾中这一项。
+        self.filter[g.key] = { value }
     end
     self:refetch()
 end
@@ -915,13 +916,13 @@ function Library:bookTools(compact, level)
             text = Filter.status(self.filter).text, icon = "arrow_drop_down", trailing = true, size = "small",
             callback = function() self:showStatus(status_btn.dimen) end,
         }
-        -- 选中了具体值就把它当按钮文案，一眼能看出当前在按什么筛。
+        -- 多选：按钮文字固定显示名目，具体选了哪些看下拉里的勾选。
         series_btn = Button:new{
-            text = self.filter.series or _("系列"), icon = "arrow_drop_down", trailing = true, size = "small",
+            text = _("系列"), icon = "arrow_drop_down", trailing = true, size = "small",
             callback = function() self:showSeries(series_btn.dimen) end,
         }
         tag_btn = Button:new{
-            text = self.filter.category or _("标签"), icon = "arrow_drop_down", trailing = true, size = "small",
+            text = _("标签"), icon = "arrow_drop_down", trailing = true, size = "small",
             callback = function() self:showTag(tag_btn.dimen) end,
         }
     end
@@ -1058,7 +1059,10 @@ function Library:buildPage(ctx)
     local g = self:currentGroup()
     local dir = g.id == "folder" and self:currentDir()
     -- 下钻中（分组里 / 文件夹非根）：「上级」+ 当前名，返回与返回键同一条路。
-    local name = g.key and (self.filter[g.key] or g.empty)
+    -- 分类 / 系列是多选数组，点进分组时只勾了一项，取第一项当标题。
+    local gv = g.key and self.filter[g.key]
+    if type(gv) == "table" then gv = gv[1] end
+    local name = (g.key and (gv or g.empty))
         or dir and dir ~= localRoot() and (dir:match("([^/]+)$") or dir)
     local left, right
     if name then
@@ -1230,9 +1234,9 @@ function Library:query()
         page = self.page,
         page_size = self.page_size,
         search = f.search or "",
-        category = f.category or "",
+        category = f.category,
         uncategorized = not not f.uncategorized,
-        series = f.series or "",
+        series = f.series,
         unseries = not not f.unseries,
         author = f.author or "",
         unauthor = not not f.unauthor,

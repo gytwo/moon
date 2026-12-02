@@ -524,10 +524,20 @@ function Catalog.listBooks(source_id, opts)
     if opts.uncategorized then
         where = where .. (use_terms and (" AND " .. TermsDB.notExistsClause("category", "b"))
             or " AND (b.category IS NULL OR b.category='')")
-    elseif opts.category and opts.category ~= "" then
+    elseif opts.category then
+        -- 分类可以是数组（多选）或单串（分组页签点进来）。
         if use_terms then
-            where = where .. " AND " .. TermsDB.existsClause("category", opts.category, "b", args)
-        else
+            local clause = type(opts.category) == "table"
+                and TermsDB.existsAnyClause("category", opts.category, "b", args)
+                or TermsDB.existsClause("category", opts.category, "b", args)
+            if clause then where = where .. " AND " .. clause end
+        elseif type(opts.category) == "table" then
+            local slots = {}
+            for _idx, v in ipairs(opts.category) do slots[#slots + 1] = "?"; args[#args + 1] = v end
+            if #slots > 0 then
+                where = where .. " AND b.category IN (" .. table.concat(slots, ",") .. ")"
+            end
+        elseif opts.category ~= "" then
             where = where .. " AND b.category=?"
             args[#args + 1] = opts.category
         end
@@ -535,10 +545,19 @@ function Catalog.listBooks(source_id, opts)
     if opts.unseries then
         where = where .. (use_terms and (" AND " .. TermsDB.notExistsClause("series", "b"))
             or " AND (b.series IS NULL OR b.series='')")
-    elseif opts.series and opts.series ~= "" then
+    elseif opts.series then
         if use_terms then
-            where = where .. " AND " .. TermsDB.existsClause("series", opts.series, "b", args)
-        else
+            local clause = type(opts.series) == "table"
+                and TermsDB.existsAnyClause("series", opts.series, "b", args)
+                or TermsDB.existsClause("series", opts.series, "b", args)
+            if clause then where = where .. " AND " .. clause end
+        elseif type(opts.series) == "table" then
+            local slots = {}
+            for _idx, v in ipairs(opts.series) do slots[#slots + 1] = "?"; args[#args + 1] = v end
+            if #slots > 0 then
+                where = where .. " AND b.series IN (" .. table.concat(slots, ",") .. ")"
+            end
+        elseif opts.series ~= "" then
             where = where .. " AND b.series=?"
             args[#args + 1] = opts.series
         end

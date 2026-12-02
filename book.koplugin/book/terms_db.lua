@@ -197,6 +197,26 @@ function TermsDB.existsClause(kind, term, alias, args)
         .. " AND t.stable_id=" .. alias .. ".stable_id AND t.kind=? AND t.term=?)"
 end
 
+--- 多值版本：任一 term 命中即算（多选筛选用）。terms 为空返回 nil。
+---@param kind "author"|"series"|"category"
+---@param terms string[]
+---@param alias string books 表别名
+---@param args table
+---@return string|nil
+function TermsDB.existsAnyClause(kind, terms, alias, args)
+    if type(terms) ~= "table" or #terms == 0 then return nil end
+    if #terms == 1 then return TermsDB.existsClause(kind, terms[1], alias, args) end
+    args[#args + 1] = kind
+    local slots = {}
+    for i = 1, #terms do
+        slots[i] = "?"
+        args[#args + 1] = terms[i]
+    end
+    return "EXISTS (SELECT 1 FROM book_terms t WHERE t.source_id=" .. alias .. ".source_id"
+        .. " AND t.stable_id=" .. alias .. ".stable_id AND t.kind=? AND t.term IN ("
+        .. table.concat(slots, ",") .. "))"
+end
+
 --- 没有该维度任何值的条件。
 ---@param kind "author"|"series"|"category"
 ---@param alias string
