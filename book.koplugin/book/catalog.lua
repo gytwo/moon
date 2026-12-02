@@ -743,12 +743,16 @@ function Catalog.folderPageAsync(source_id, opts, cb)
         qargs[#qargs + 1] = prefix
         push(root_args)
         qargs[#qargs + 1] = prefix .. "\255"
-        -- 顺带取 stable_id / cover / 最近阅读时间，给没约定封面的文件夹挑最近读过的书封面。
+        -- 顺带取 cover / 最近阅读时间，给没约定封面的文件夹挑最近读过的书封面。
+        -- ⚠️ 这里不能用 MAX()：它是聚合函数，没有 GROUP BY 时整张结果会被压成一行，
+        -- 子文件夹统计就只剩第一条路径（文件夹全都消失了）。改用相关的标量子查询，
+        -- 一行一本书，文件夹按路径前缀聚合才有意义。
         local result, nrows = DB.query(
             "SELECT " .. expr .. ", books.stable_id, books.cover,"
-                .. " MAX(COALESCE(p.updated_at, 0), books.read_at)"
-                .. " FROM books LEFT JOIN pending_progress p"
-                .. " ON p.source_id=books.source_id AND p.stable_id=books.stable_id"
+                .. " (SELECT MAX(pp.updated_at) FROM pending_progress pp"
+                .. " WHERE pp.source_id=books.source_id AND pp.stable_id=books.stable_id),"
+                .. " books.read_at"
+                .. " FROM books"
                 .. " WHERE " .. where
                 .. " AND books.source_id='local' AND books.deleted=0 AND books.hidden=0"
                 .. " AND " .. expr .. ">=? AND " .. expr .. "<?;",
@@ -762,7 +766,8 @@ function Catalog.folderPageAsync(source_id, opts, cb)
                 counts[name] = (counts[name] or 0) + 1
                 local cover = folderBookCover(result[2][i], result[3][i])
                 if cover then
-                    local at = tonumber(result[4][i]) or 0
+                    -- 最近阅读时间取「进度更新时间」与「书行 read_at」里较晚的那个。
+                    local at = math.max(tonumber(result[4][i]) or 0, tonumber(result[5][i]) or 0)
                     local cur = recent[name]
                     if not cur or at > cur.at then
                         recent[name] = { at = at, cover = cover }
