@@ -32,6 +32,9 @@ local function sourceId()
     local readerui = package.loaded["apps/reader/readerui"]
     local ui = readerui and readerui.instance
     link = link or (ui and Linked.get(ui))
+    -- 快捷面板在菜单构建阶段就被调用，没有 guard 兜底：这里抛错会直接终止 KOReader 进程。
+    -- 关联记录结构不对（历史残留的 true / 空表等）一律当没关联，绝不透给 Lender。
+    if not Linked.valid(link) then return nil, false end
     local lender = Lender.get(Lender.idOf(link))
     if lender and lender:configured() then return lender.id, false end
     return nil, false

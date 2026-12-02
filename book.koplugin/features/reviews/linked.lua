@@ -64,10 +64,26 @@ local AHEAD = 2
 ---@field job { job: { cancel: fun() }, page: integer }|nil 在飞的扫页子进程
 ---@field logged table<WechatReviewHotspot, boolean> 已记过「对不上」日志的原句
 
+-- 关联记录的形状：{ source_id, book_id, title? }。旧版本和异常写入路径会在同一个键上留下
+-- true、空表、字符串之类结构不对的残留；布尔和数字不能取字段，透到下游会直接抛错。
+local function valid(link)
+    return type(link) == "table"
+        and type(link.source_id) == "string" and link.source_id ~= ""
+        and type(link.book_id) == "string" and link.book_id ~= ""
+end
+Linked.valid = valid
+
 ---@param ui table ReaderUI
 ---@return ReviewLink|nil
 function Linked.get(ui)
-    return ui.doc_settings and ui.doc_settings:readSetting(KEY)
+    if not (ui and ui.doc_settings) then return nil end
+    local link = ui.doc_settings:readSetting(KEY)
+    if link == nil then return nil end
+    if valid(link) then return link end
+    -- 这条关联已经没法用了，顺手删掉，免得每次重绘都再判一遍。
+    require("utils.log").warn("book.reviews drop stale link", type(link))
+    ui.doc_settings:delSetting(KEY)
+    return nil
 end
 
 ---@param ui table ReaderUI
@@ -565,8 +581,18 @@ end
 ---@return ReviewLink|nil
 function Linked.getFor(identity)
     if not (identity and identity.stable_id) then return nil end
-    local links = require("utils.settings").get("features.reviews").chapter_links or {}
-    return links[linkKey(identity)]
+    local MoonSettings = require("utils.settings")
+    local data = MoonSettings.get("features.reviews")
+    local links = data.chapter_links or {}
+    local key = linkKey(identity)
+    local link = links[key]
+    if link == nil then return nil end
+    if valid(link) then return link end
+    -- 这张表所有章会话共用：只丢掉这一项再落盘，别的书不受牵连。
+    require("utils.log").warn("book.reviews drop stale chapter link", type(link))
+    links[key] = nil
+    MoonSettings.save("features.reviews", data)
+    return nil
 end
 
 ---@param identity BookIdentity
