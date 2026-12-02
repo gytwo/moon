@@ -449,6 +449,12 @@ local function buildGrid(ctx, books, m, on_open, show_status, lib)
     -- 文件夹条目（文件夹视图里的子目录）走 Rows.folder：纸片叠层 + 方框 + 册数角标，
     -- 一眼能认出是目录。拿它当普通书渲染的话，封面是从夹内挑来的、标题又是目录名，
     -- 结果就是一本书配了个不相干的名字，认不出来。
+    --
+    -- 对齐：书籍卡片的封面下面还有书名 / 作者行，文件夹卡片只有封面那块。
+    -- 同一个格子里上下居中会把它顶到「封面 + 标题」的正中间，看着歪。
+    -- 下方补一块等高的空白，让两者的封面顶边齐平。高度直接取网格度量里
+    -- cell_h - ch，就是 captionExtra 那份，不必重算。
+    local caption_extra = math.max(0, (m.cell_h or m.ch) - m.ch)
     local grid = VerticalGroup:new{ align = "left" }
     local rows = math.min(m.rows, math.ceil(#books / m.cols))
     for r = 1, rows do
@@ -459,8 +465,18 @@ local function buildGrid(ctx, books, m, on_open, show_status, lib)
             if not book then break end
             if c > 1 then row[#row + 1] = HorizontalSpan:new{ width = m.gap } end
             if book.is_folder then
-                row[#row + 1] = Rows.folder(ctx, nil, book.title, book.count or 0,
+                local card = Rows.folder(ctx, nil, book.title, book.count or 0,
                     m.slot_w, m.cw, m.ch, function() on_open(book, nil, m.cw, m.ch) end)
+                if caption_extra > 0 then
+                    -- 只补下方留白，不撑高卡片本身：封面顶边与书籍封面齐平。
+                    row[#row + 1] = VerticalGroup:new{
+                        align = "left",
+                        card,
+                        VerticalSpan:new{ width = caption_extra },
+                    }
+                else
+                    row[#row + 1] = card
+                end
             else
                 row[#row + 1] = CoverCell.build(
                     ctx, book, m.slot_w, m.cw, m.ch, on_open, show_status,
