@@ -511,10 +511,10 @@ local function scanFiles(root, flat)
     --- 递归遍历一层目录，把书籍文件连同继承来的分类/系列收进 files。
     --- 跳过 . 前缀项与 .sdr 边车目录；depth 超过 2 不再下钻（flat 时不限）。
     ---@param dir string 当前目录绝对路径
-    ---@param category string|nil 继承的分类（一级子目录名）
-    ---@param series string|nil 继承的系列（二级子目录名）
+    ---@param series string|nil 继承的系列（一级子目录名）
+    ---@param category string|nil 继承的分类（二级子目录名）
     ---@param depth number 当前层级，根为 1
-    local function walk(dir, category, series, depth)
+    local function walk(dir, series, category, depth)
         local ok, iter, state = pcall(lfs.dir, dir)
         if not ok then
             if depth == 1 then error(iter, 0) end
@@ -531,13 +531,13 @@ local function scanFiles(root, flat)
                     if attr.mode == "directory" then
                         -- KOReader 的 .sdr 边车目录不是书籍分类，不下钻；软链接目录也不跟（可能指回上级，扫出根外）
                         if name:sub(-4) ~= ".sdr" and lfs.symlinkattributes(path, "mode") ~= "link" then
-                            -- 下钻：根下的一级目录名是分类，分类下的二级目录名是系列
+                            -- 下钻：根下的一级目录名是系列，系列下的二级目录名是分类
                             if flat then
-                                walk(path, category, series, depth + 1)
+                                walk(path, series, category, depth + 1)
                             elseif depth == 1 then
                                 walk(path, name, nil, depth + 1)
                             elseif depth == 2 then
-                                walk(path, category, name, depth + 1)
+                                walk(path, series, name, depth + 1)
                             end
                         end
                     elseif attr.mode == "file" and isBookFile(name) and not isDrmMobi(name, path) then

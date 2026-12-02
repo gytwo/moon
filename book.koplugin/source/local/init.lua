@@ -282,19 +282,4 @@ function Source:importBookAsync(temp_path, filename, cb)
     return self._client:importAsync(temp_path, filename, cb)
 end
 
---- 手动改分类/系列 = 移动文件（分类/系列即目录层级），stable_id 跟着变。
----@param stable_id string 当前文件绝对路径
----@param category string|nil
----@param series string|nil
----@return string|nil new_stable_id, string|nil err
-function Source:moveBook(stable_id, category, series)
-    if self._client:isWebdav() then
-        -- WebDAV 下分类/系列只是 books.sync 元数据，不移动文件。编辑框随后 upsertLocal 写字段；
-        -- 这里先标脏，否则下一轮同步会用远端书目把这次编辑覆盖回去。
-        require("book.books_db").setLibraryMembership(self.id, stable_id, true)
-        return stable_id
-    end
-    return self._client:moveBook(stable_id, category, series)
-end
-
 return Local

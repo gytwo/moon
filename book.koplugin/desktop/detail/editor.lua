@@ -42,8 +42,8 @@ function Detail:openEditor()
 end
 
 --- 保存编辑结果到 books 表（进度/简介/md5 保留），完成后 reload 重绘。
---- 本地源开启「按文件夹分类」时：分类/系列即目录层级，改动会移动文件、stable_id 跟着变；关闭时只改库
----（opens/reading_stats/pending_progress 由 moveBook 里的 renameStableId 迁移）。
+--- 编辑只写 user 层，**不碰文件**：目录结构是 folder 层（扫盘单向派生），
+--- 内嵌元数据是 embedded 层（刷新时重读），三层各自独立，互不覆盖。
 ---@param fields table 对话框字段值：书名/作者/分类/系列
 function Detail:saveMeta(fields)
     local book = self.book
@@ -63,17 +63,6 @@ function Detail:saveMeta(fields)
     local series = nonempty(fields[4])
     local owner = Common.bookOwnerSource(book, self.source)
     local sid = book.stable_id
-    if type(owner.moveBook) == "function" then
-        if not category then
-            series = nil -- 本地源系列必须挂在分类下，与扫盘派生语义一致
-        end
-        local moved, err = owner:moveBook(book.stable_id, category, series)
-        if not moved then
-            if not self.closed then Toast:new{ text = err, timeout = 2 }:show() end
-            return
-        end
-        sid = moved
-    end
     local BookDB = require("book.books_db")
     local existing = BookDB.get(book.source_id, sid)
     local saved = BookDB.upsertLocal({
