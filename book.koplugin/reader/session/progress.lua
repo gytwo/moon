@@ -184,6 +184,11 @@ end
 function ReaderProgress.applyLocalPending(snapshot, prepared)
     local id = snapshot and snapshot.identity
     if not id or not snapshot.ui then return end
+    -- 纯本地目录没有远端（本地源自己也是按 isWebdav 判的）：位置真相就是 .sdr，
+    -- KOReader 开书时已经按 sidecar 恢复好了。这里再拿进度库里的副本回落，
+    -- 就是拿旧值把 .sdr 里正确的位置拽回去（applyPosition 还会把旧值写回 sidecar）。
+    local client = id.source and id.source._client
+    if client and type(client.isWebdav) == "function" and not client:isWebdav() then return end
     local row = prepared
     if row == nil then row = ProgressDB.get(id.source_id, id.stable_id) end
     if not row then return end
