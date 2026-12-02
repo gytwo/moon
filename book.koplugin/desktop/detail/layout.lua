@@ -22,6 +22,7 @@ local ACTIONS = {
     scrape = "startScrape",
     download = "chooseCacheRange",
     download_book = "downloadBook",
+    export_epub = "exportEpub",
     read = "toggleRead",
     unread = "toggleRead",
     clear_cache = "clearCache",
