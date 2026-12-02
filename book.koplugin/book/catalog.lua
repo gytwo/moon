@@ -840,6 +840,21 @@ function Catalog.groupCountsAsync(source_id, column, cb, with_covers)
     end)
 end
 
+--- 一列的分组计数（同步版）。已解析好 scope 时用，避免为了下拉再走一遍 deferScoped。
+--- 本地源走 book_terms（一本书的分类 / 系列可能是多个值）；其它源按单值列 GROUP BY。
+---@param scope string|string[]
+---@param column "authors"|"series"|"category"
+---@return table[]|nil 行带 [column] 与 count
+function Catalog.groupCounts(scope, column)
+    if not validScope(scope) then return nil end
+    local only = type(scope) == "table" and scope[1] or scope
+    if type(scope) == "table" and #scope > 1 then only = nil end
+    if only == "local" then
+        return require("book.terms_db").countsBy(column, scope)
+    end
+    return require("book.books_db").countsBy(column, scope)
+end
+
 --- 状态筛选下拉用的计数（阅读状态 / 已下载 / 隐藏 / 混合时各源）。
 --- 分类 / 系列 / 作者分组走 groupCountsAsync，打开状态菜单时不要拖三条全库 GROUP BY。
 ---@param source_id string
@@ -852,6 +867,10 @@ function Catalog.filtersAsync(source_id, cb)
             read_counts = BookDB.readStatusCountsBySource(scope),
             downloaded_count = BookDB.downloadedCountBySource(scope, chapterSources()),
             hidden_count = BookDB.hiddenCountBySource(scope),
+            -- 系列 / 标签下拉用的计数。本地源走 book_terms（多值维度，一本书可能占
+            -- 多个桶），其它源仍是单值列。
+            series_counts = Catalog.groupCounts(scope, "series"),
+            tag_counts = Catalog.groupCounts(scope, "category"),
         }
         -- 仅多源混合时给出源分组；顺序跟已启用列表，册数来自聚合。
         if type(scope) == "table" then
