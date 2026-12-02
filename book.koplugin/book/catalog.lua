@@ -516,17 +516,32 @@ function Catalog.listBooks(source_id, opts)
         where = where .. " AND b.source_id=?"
         args[#args + 1] = opts.source_id
     end
+    -- 本地源的书走 book_terms 多值表：目录名、内嵌元数据、用户手改三层的分类 / 系列 /
+    -- 作者都可能不止一个，一本书能同时属于「玄幻」「都市」，精确等值比不了。
+    -- 在线源只有一个来源（自己的书架同步），单列就是全部，仍按精确匹配。
+    local TermsDB = require("book.terms_db")
+    local use_terms = source_id == "local"
     if opts.uncategorized then
-        where = where .. " AND (b.category IS NULL OR b.category='')"
+        where = where .. (use_terms and (" AND " .. TermsDB.notExistsClause("category", "b"))
+            or " AND (b.category IS NULL OR b.category='')")
     elseif opts.category and opts.category ~= "" then
-        where = where .. " AND b.category=?"
-        args[#args + 1] = opts.category
+        if use_terms then
+            where = where .. " AND " .. TermsDB.existsClause("category", opts.category, "b", args)
+        else
+            where = where .. " AND b.category=?"
+            args[#args + 1] = opts.category
+        end
     end
     if opts.unseries then
-        where = where .. " AND (b.series IS NULL OR b.series='')"
+        where = where .. (use_terms and (" AND " .. TermsDB.notExistsClause("series", "b"))
+            or " AND (b.series IS NULL OR b.series='')")
     elseif opts.series and opts.series ~= "" then
-        where = where .. " AND b.series=?"
-        args[#args + 1] = opts.series
+        if use_terms then
+            where = where .. " AND " .. TermsDB.existsClause("series", opts.series, "b", args)
+        else
+            where = where .. " AND b.series=?"
+            args[#args + 1] = opts.series
+        end
     end
     if type(opts.dir) == "string" and opts.dir ~= "" then
         -- 只取该目录下直接放的书；substr 按字符计，前缀长度也要按字符数。
@@ -545,10 +560,15 @@ function Catalog.listBooks(source_id, opts)
         end
     end
     if opts.unauthor then
-        where = where .. " AND (b.authors IS NULL OR b.authors='')"
+        where = where .. (use_terms and (" AND " .. TermsDB.notExistsClause("author", "b"))
+            or " AND (b.authors IS NULL OR b.authors='')")
     elseif opts.author and opts.author ~= "" then
-        where = where .. " AND b.authors=?"
-        args[#args + 1] = opts.author
+        if use_terms then
+            where = where .. " AND " .. TermsDB.existsClause("author", opts.author, "b", args)
+        else
+            where = where .. " AND b.authors=?"
+            args[#args + 1] = opts.author
+        end
     end
     if opts.search and opts.search ~= "" then
         where = where .. [[ AND (b.title LIKE ? ESCAPE '\' OR b.authors LIKE ? ESCAPE '\' OR b.stable_id LIKE ? ESCAPE '\')]]
@@ -798,7 +818,13 @@ end
 function Catalog.groupCountsAsync(source_id, column, cb, with_covers)
     return deferScoped(source_id, cb, function(scope)
         local BookDB = require("book.books_db")
-        local rows = BookDB.countsBy(column, scope)
+        -- 本地源走 book_terms（一本书的分类 / 系列 / 作者都可能是多个值，按单值列
+        -- GROUP BY 会把「玄幻；都市」当成一个桶）。在线源只有一个来源，单列就够。
+        local rows
+        if source_id == "local" then
+            rows = require("book.terms_db").countsBy(column, scope)
+        end
+        if not rows then rows = BookDB.countsBy(column, scope) end
         if with_covers then
             local samples = BookDB.samplesBy(column, scope, 3)
             for i = 1, #rows do
