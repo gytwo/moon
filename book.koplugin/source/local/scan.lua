@@ -72,6 +72,8 @@ local function isLegacySplit(filename, title, authors)
 end
 
 --- 书名还是文件名兜底（整段文件名，或旧版拆出来的两半），文档元数据可以盖掉。
+--- 作者缺失时也算缺资料：扫盘阶段作者恒为 nil（文件名分不出谁是谁），
+--- 只看书名会让「书名已被修补、作者仍空」的书永远补不上作者，一直显示未知作者。
 ---@param filename string
 ---@param title string|nil
 ---@param authors string|nil
@@ -79,6 +81,7 @@ end
 local function needsMeta(filename, title, authors)
     if type(title) ~= "string" or Text.trim(title) == "" then return true end
     if title == Text.trim(filename:gsub("%.[^.]+$", "")) then return true end
+    if type(authors) ~= "string" or Text.trim(authors) == "" then return true end
     return isLegacySplit(filename, title, authors)
 end
 
@@ -238,6 +241,24 @@ local function writeFiles(files, known, full_snapshot, kept, root, moves)
         if not cached or f.changed then
             known[f.path] = BookDB.get(SOURCE_ID, stable_id) or known[f.path]
         end
+        -- 书名里带的「分类 / 系列」（解析文件名得来的那两层）写进 book_terms 的 folder 层：
+        -- 用户手动编的走 user 层，内嵌元数据走 embedded 层，三层互不覆盖，查询时合并去重。
+        -- ⚠️ 键必须是 stable_id，不能是 f.path：书被移动过 / 按 md5 归并过后两者不同，
+        -- 而筛选（TermsDB.existsClause）是拿 b.stable_id 去关联的。
+        if f.category or f.series or f.keywords then
+            local TermsDB = require("book.terms_db")
+            if f.category then
+                TermsDB.setTerms(SOURCE_ID, stable_id, "category", { f.category }, "folder")
+            end
+            if f.series then
+                TermsDB.setTerms(SOURCE_ID, stable_id, "series", { f.series }, "folder")
+            end
+            -- 内嵌元数据里的分类关键词（EPUB 的 dc:subject）单独占 embedded 层：
+            -- 和目录名派生的分类各归各的，一起出现在同一本书的分类里。
+            if f.keywords then
+                TermsDB.setTermsFromString(SOURCE_ID, stable_id, "category", f.keywords, "embedded")
+            end
+        end
     end
     if not full_snapshot then return true end
     -- 换目录后还没搬进来的书先留下 path 等下次按 md5 收编，不要被 reconcile 清掉。
@@ -289,15 +310,67 @@ local function markCoverTried(index, items)
     if rows[1] then ScanDB.save(index, rows, true) end
 end
 
---- 补齐：未试过的在架本地书开引擎提封面，并把仍是文件名兜底的书名换成文档元数据。
---- 已有封面且书名不是文件名兜底的，只记 tried，不开文档。
+--- 单本重读内嵌元数据：详情页「刷新元数据」用。只写 embedded 层（folder / user 不动）。
+---@param self LocalClient
+---@param path string 书文件绝对路径（纯本地书 stable_id 即 path）
+---@param cb fun(ok: boolean, err: string|nil)
+---@return { cancel: fun() }|nil
+function Scan.refreshBookMetaAsync(self, path, cb)
+    local BookDB = require("book.books_db")
+    local row = BookDB.get(SOURCE_ID, path)
+    if not row or row.deleted ~= 0 then
+        return defer(cb, false, _("书籍不在书架"))
+    end
+    if lfs.attributes(path, "mode") ~= "file" then
+        return defer(cb, false, _("书籍文件不存在"))
+    end
+    local job = Job.run(function()
+        return parseBookProps(path, path)
+    end, {
+        name = "local.refresh_meta",
+        kind = "light",
+        on_done = function(props)
+            if not props then
+                cb(false, _("无法读取内嵌元数据"))
+                return
+            end
+            -- 系列 / 分类取本次解析结果，原样回写旧值会让 books.series 永远是空。
+            local ok = BookDB.upsertLocal({
+                source_id = SOURCE_ID, stable_id = path,
+                title = props.title or row.title,
+                authors = props.authors or row.authors,
+                intro = props.intro or row.intro,
+                category = props.keywords or row.category,
+                series = (props.series ~= nil and props.series ~= "") and props.series or row.series,
+                meta = { language = props.language or (row.meta and row.meta.language) },
+            })
+            if ok then
+                -- 只动 embedded：用户手改的 user 层与目录派生的 folder 层都保留。
+                local TermsDB = require("book.terms_db")
+                TermsDB.setTermsFromString(SOURCE_ID, path, "author", props.authors, "embedded")
+                TermsDB.setTermsFromString(SOURCE_ID, path, "series", props.series, "embedded")
+                TermsDB.setTermsFromString(SOURCE_ID, path, "category", props.keywords, "embedded")
+            end
+            cb(ok == true, ok and nil or _("保存元数据失败"))
+        end,
+        on_failed = function(err)
+            require("utils.log").warn("book local refresh meta failed", path, err)
+            cb(false, tostring(err))
+        end,
+    })
+    return { cancel = function() job:cancel() end }
+end
+
+--- 补齐：未试过的在架本地书开引擎提封面，并把文件名兜底的书名 / 缺的作者系列等换成文档元数据。
+--- 已有封面且元数据也不缺的，只记 tried，不开文档。
 --- 旧版把「A - B」拆成书名/作者的，即使封面和 tried 都在也再核对一次；核对过记 props，避免每轮重开。
 --- 可取消；崩溃记 skip 并落 tried，避免每轮同书再崩；没做完的下次 ensureEnrich 接着啃。
 ---@param self LocalClient
 ---@param cb fun()|nil
 ---@param report fun(text: string, done: integer|nil, total: integer|nil)|nil
+---@param force boolean|nil 强制重开文档（用户手动刷新时用，无视封面缓存与 tried 标记）
 ---@return { cancel: fun() }
-function Scan.enrichAsync(self, cb, report)
+function Scan.enrichAsync(self, cb, report, force)
     report = report or function() end
     cb = cb or function() end
     local index = ScanDB.all()
@@ -309,14 +382,19 @@ function Scan.enrichAsync(self, cb, report)
             local seen = index[path]
             local name = path:match("([^/]+)$") or path
             local legacy = isLegacySplit(name, row.title, row.authors)
-            -- 封面试过且不是待核对的旧拆分：跳过。阅读会话会先把封面存下来，不能据此当成元数据已经对过。
-            if not (seen and seen.cover) or (legacy and not (seen and seen.props)) then
+            local needs_meta = needsMeta(name, row.title, row.authors)
+            -- 封面试过且不是待核对的旧拆分、元数据也不缺：跳过。阅读会话会先把封面存下来，
+            -- 不能据此当成元数据已经对过。元数据缺（作者 / 系列 / 关键词空）时必须重开一次，
+            -- 否则「封面早已存在、作者仍为 nil」的书永远补不上作者。
+            -- force：用户主动刷新，一律重开一次。
+            if force or not (seen and seen.cover) or (legacy and not (seen and seen.props))
+                or (needs_meta and not (seen and seen.props)) then
                 pending[#pending + 1] = {
                     path = path,
                     fp = seen and seen.fp,
                     md5 = row.md5 or (seen and seen.md5),
                     has_cover = lfs.attributes(coverPath(path), "mode") == "file",
-                    needs_meta = needsMeta(name, row.title, row.authors),
+                    needs_meta = needs_meta,
                 }
             end
         end
@@ -333,7 +411,8 @@ function Scan.enrichAsync(self, cb, report)
         local opening
         local todo, tried = {}, {}
         for _idx, item in ipairs(pending) do
-            if skip[item.path] or (item.has_cover and not item.needs_meta) then
+            -- force 时不看已有封面，一律排队等开文档。
+            if skip[item.path] or (not force and item.has_cover and not item.needs_meta) then
                 tried[#tried + 1] = item
             else
                 todo[#todo + 1] = item
@@ -353,7 +432,10 @@ function Scan.enrichAsync(self, cb, report)
                     path = item.path, fp = item.fp, md5 = item.md5,
                     title = props.title, authors = props.authors,
                     intro = props.intro, language = props.language,
-                    props_tried = item.needs_meta and true or nil,
+                    series = props.series, keywords = props.keywords,
+                    -- 只有真的提取到作者才记「元数据已核过」。文件本身没有作者时一直记 false，
+                    -- 下次同步还要再试：那时可能换了有完整元数据的文件 / 用户补了 sidecar。
+                    props_tried = (item.needs_meta and props.authors ~= nil) and true or nil,
                 }
             end
             return { books = out }
@@ -369,18 +451,38 @@ function Scan.enrichAsync(self, cb, report)
             end,
             on_done = function(result)
                 markCoverTried(index, result.books or {})
+                local TermsDB = require("book.terms_db")
                 for _idx, f in ipairs(result.books or {}) do
                     local name = f.path:match("([^/]+)$") or f.path
-                    local row = BookDB.get(SOURCE_ID, f.path)
-                    -- 只升级仍是文件名兜底的行，用户改过的书名不覆盖
+                    -- books 的主键是 stable_id，不是 path：先用 path 找回真实身份，
+                    -- 找不到再退回 path（等价于「这本书没被移动 / 归并过」）。
+                    local owner = BookDB.getByPath(f.path)
+                    local stable_id = owner and owner.source_id == SOURCE_ID and owner.stable_id or f.path
+                    local row = BookDB.get(SOURCE_ID, stable_id)
+                    -- 单列只升级仍是文件名兜底 / 缺作者的行，用户改过的不覆盖。
                     if row and f.title and f.title ~= "" and needsMeta(name, row.title, row.authors) then
                         BookDB.upsertLocal({
-                            source_id = SOURCE_ID, stable_id = f.path,
+                            source_id = SOURCE_ID, stable_id = stable_id,
                             title = f.title, authors = f.authors, intro = f.intro,
-                            category = row.category, series = row.series,
+                            -- 内嵌元数据里的题材 / 丛书名优先补进单列（目录名派生值另存 folder 层，
+                            -- 展示时由 getTermsText 合并）。原样回写旧值会让 books.series 永远是空。
+                            category = f.keywords or row.category,
+                            series = (f.series ~= nil and f.series ~= "") and f.series or row.series,
                             meta = { language = f.language },
                         })
                     end
+                    -- 多值维度始终按本次内嵌结果写 embedded 层：书名不需要更新时也得写，
+                    -- 否则「书名早已对、作者仍空」的书永远进不了 book_terms。只动 embedded，
+                    -- folder（目录名派生）与 user（用户手改）都不碰，查询时三层合并去重。
+                    TermsDB.setTermsFromString(SOURCE_ID, stable_id, "author", f.authors, "embedded")
+                    TermsDB.setTermsFromString(SOURCE_ID, stable_id, "series", f.series, "embedded")
+                    TermsDB.setTermsFromString(SOURCE_ID, stable_id, "category", f.keywords, "embedded")
+                end
+                -- 补齐是扫盘结束后另开的异步进程，同步任务这时早已回调「完成」，
+                -- 界面还停在旧数据上。补完必须主动通知一次，否则要等用户随手一翻
+                -- 触发重绘才看得到新作者 / 新分类。
+                if #(result.books or {}) > 0 and type(self._on_changed) == "function" then
+                    pcall(self._on_changed)
                 end
                 cb()
             end,
@@ -420,13 +522,14 @@ end
 --- 补齐未在跑才开一轮；句柄挂 client，取消扫盘时一并杀掉。
 ---@param self LocalClient
 ---@param report fun(text: string, done: integer|nil, total: integer|nil)|nil
+---@param force boolean|nil 强制重开文档（用户手动刷新时用）
 ---@return { cancel: fun() }|nil
-function Scan.ensureEnrich(self, report)
-    if self._enrich_job then return self._enrich_job end
+function Scan.ensureEnrich(self, report, force)
+    if self._enrich_job and not force then return self._enrich_job end
     local handle
     handle = Scan.enrichAsync(self, function()
         if self._enrich_job == handle then self._enrich_job = nil end
-    end, report)
+    end, report, force)
     self._enrich_job = handle
     return handle
 end
@@ -437,8 +540,9 @@ end
 ---@param self LocalClient
 ---@param cb fun(ok: boolean, err: string|nil)
 ---@param report fun(text: string, done: integer|nil, total: integer|nil)|nil 真实步骤上报
+---@param force boolean|nil 强制重开文档补齐元数据（用户全量刷新时用）
 ---@return { cancel: fun() }
-function Scan.scanAsync(self, cb, report)
+function Scan.scanAsync(self, cb, report, force)
     local valid, path_err = self:validatePath()
     if not valid then return defer(cb, false, path_err) end
     report = report or function() end
@@ -508,7 +612,7 @@ function Scan.scanAsync(self, cb, report)
                     require("utils.log").dbg("book.perf local.scan", Perf.elapsedMs(started_at), "ms",
                         "files", #files, unchanged and "unchanged" or "committed")
                     cb(true)
-                    Scan.ensureEnrich(self, report)
+                    Scan.ensureEnrich(self, report, force)
                 else
                     require("utils.log").warn("book local scan commit failed at", step, "files", #files)
                     cb(false, "failed to commit local scan: " .. tostring(step))
@@ -519,7 +623,7 @@ function Scan.scanAsync(self, cb, report)
                 -- 轻扫不再开文档，子进程崩多半是列目录 / md5；整轮失败，已批落盘的索引与书目保留续扫
                 require("utils.log").warn("book local scan failed", err)
                 cb(false, err or "local scan failed")
-                Scan.ensureEnrich(self, report)
+                Scan.ensureEnrich(self, report, force)
             end,
             on_cancelled = function()
                 -- 已批入库的留下；补齐接着啃已在架缺封面的
@@ -707,6 +811,8 @@ function Scan.indexOneAsync(self, path, cb)
         f.cover_tried = true
         if props.title and props.title ~= "" then
             f.title, f.authors, f.intro, f.language = props.title, props.authors, props.intro, props.language
+            -- 文档内嵌的系列 / 分类关键词也是一本书的多值来源，交给 commit 后写 embedded 层
+            f.series, f.keywords = props.series, props.keywords
         elseif not f.title or f.title == "" then
             f.title, f.authors = parseFilename(name)
         end

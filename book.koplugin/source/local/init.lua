@@ -180,8 +180,24 @@ function Source:syncBooksAsync(opts, cb)
             { refresh = opts.force, dirty_only = opts.dirty_only, on_progress = opts.on_progress,
                 on_background = opts.on_background })
     end
-    -- force 只跳过自动同步节流；封面补齐另开进程，不认「手动刷新 = 重提全部封面」。
-    return self._client:scanAsync(done, opts.on_progress)
+    -- force（全量刷新）除了跳过自动同步节流，也把「重开文档补齐元数据」带进补齐进程：
+    -- 文件名早已对上、只是作者 / 系列 / 关键词还空着的书，只有这条路能让它重读一次。
+    -- on_changed：补齐是异步的，同步任务那时已回调完成；补完靠它通知界面重读，
+    -- 否则作者要等用户随手翻一下触发重绘才显示出来。
+    self._client._on_changed = opts.on_changed
+    return self._client:scanAsync(done, opts.on_progress, opts.force)
+end
+
+--- 单本重读文件内嵌元数据（详情页「刷新元数据」用）。纯本地目录直接开文件；
+--- WebDAV 书的本地镜像不一定在，交给调用方按 isRemote 挡住。
+---@param stable_id string
+---@param cb fun(ok: boolean, err: string|nil)
+---@return { cancel: fun() }|nil
+function Source:refreshBookMetaAsync(stable_id, cb)
+    if type(self._client.refreshBookMetaAsync) ~= "function" then
+        return SourceBase.defer(cb, false, _("当前数据源不支持"))
+    end
+    return self._client:refreshBookMetaAsync(stable_id, cb)
 end
 
 --- 纯本地目录没有远端：进度域直接 skipped；WebDAV 走通用 book.progress（开书拉取 + 冲突弹窗，关书推脏）。

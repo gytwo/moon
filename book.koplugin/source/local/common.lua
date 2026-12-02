@@ -447,10 +447,33 @@ local function ensureCover(path)
     end
 end
 
+--- 多值字符串规范化：分号 / 逗号 / 顿号 / 中点 / 制表 / 换行 都认，去重后换行拼接。
+--- 分类 / 标签本来就是多值，一件书可以同时属于「玄幻」「都市」。
+---@param raw string|nil
+---@return string|nil
+local function normalizeList(raw)
+    if type(raw) ~= "string" or raw == "" then return nil end
+    local s = raw
+        :gsub(";", "\n")
+        :gsub(",", "\n")
+        :gsub("\t", "\n")
+        :gsub("\227\128\129", "\n")  -- 顿号 U+3001
+        :gsub("\194\183", "\n")      -- 中点 U+00B7
+    local list, seen = {}, {}
+    for tag in s:gmatch("[^\n]+") do
+        tag = Text.trim(tag)
+        if tag ~= "" and not seen[tag] then
+            seen[tag] = true
+            list[#list + 1] = tag
+        end
+    end
+    return #list > 0 and table.concat(list, "\n") or nil
+end
+
 --- 解析单本书元数据 + 封面；失败返回 nil（损坏 / 无引擎）。
 ---@param path string 书路径
 ---@param cover_key string|nil 封面缓存键（stable_id）；缺省即 path
----@return { title: string|nil, authors: string|nil, intro: string|nil, language: string|nil }|nil
+---@return { title: string|nil, authors: string|nil, intro: string|nil, language: string|nil, series: string|nil, series_index: number|nil, keywords: string|nil }|nil
 local function parseBookProps(path, cover_key)
     local ok, props = pcall(withDocument, path, function(doc)
         local p = doc:getProps()
@@ -466,6 +489,9 @@ local function parseBookProps(path, cover_key)
         authors = field(props.authors),
         intro = field(Text.stripHtml(props.description)),
         language = field(props.language),
+        series = normalizeList(props.series),
+        series_index = tonumber(props.series_index),
+        keywords = normalizeList(props.keywords),
     }
 end
 
