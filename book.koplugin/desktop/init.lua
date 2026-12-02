@@ -928,6 +928,30 @@ function Desktop.hostPlugin(ui, hint)
     return nil
 end
 
+--- KOReader 原生文件对话框（重命名、转格式、导出高亮等），需要文件管理器和本地文件。
+--- 与 detail.openMenu 的月读菜单是两套东西，手势动作里分别对应 native / menu。
+---@param desktop BookDesktop|nil
+---@param book Book
+function Desktop.nativeMenu(desktop, book)
+    local path = book and book.path
+    if not path or path == "" then
+        require("ui.themes.widgets.toast"):new{ text = _("本书没有本地文件") }:show()
+        return
+    end
+    local ui = desktop and desktop.plugin and desktop.plugin.ui
+    local fc = ui and ui.file_chooser
+    if not fc then
+        require("ui.themes.widgets.toast"):new{ text = _("KOReader 菜单仅在有文件管理器时可用") }:show()
+        return
+    end
+    fc:showFileDialog({
+        path = path,
+        is_file = true,
+        is_go_up = false,
+        text = book.title or book.stable_id,
+    })
+end
+
 --- FM 显示时按启动项自动开桌面，本进程只开一次；Reader 实例忽略。
 ---@param plugin BookPlugin
 function Desktop.autoOpen(plugin)

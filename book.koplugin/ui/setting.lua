@@ -36,10 +36,12 @@ return {
         library_text_cover_style = "color",
         library_text_cover_truncate = true,
         library_tap = "open",
-        -- 双击 / 长按封面：none / open / detail。开双击后书库页的单击要多等一个双击间隔。
-        library_double_tap = "none",
-        library_hold = "none",
-        -- 封面 / 列表行的「更多」：detail 进详情、menu 弹详情页右上角菜单、none 不显示。
+        -- 单击 / 双击 / 长按封面：none / open / detail / menu / native。
+        -- menu 是月读自己的详情操作菜单，native 是 KOReader 原生文件对话框，两套功能不同。
+        -- 开双击后书库页的单击要多等一个双击间隔。
+        library_double_tap = "native",
+        library_hold = "menu",
+        -- 封面 / 列表行的「更多」：detail 进详情、menu 弹详情页右上角菜单、native 弹 KOReader 菜单、none 不显示。
         library_more = "detail",
         library_random = true,
         -- 书库显示哪些分组页签（书籍恒显示）；文件夹只对本地源生效。

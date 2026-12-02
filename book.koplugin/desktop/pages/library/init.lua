@@ -962,13 +962,28 @@ function Library:buildPage(ctx)
         local lib = CoverCell.libraryConf()
         local on_tap = on_open
         if lib.tap_detail then on_tap = function(book) on_detail(book) end end
-        local ACTIONS = { open = on_open, detail = function(book) on_detail(book) end }
+        local ACTIONS = {
+            open = on_open,
+            detail = function(book) on_detail(book) end,
+            -- 「弹出菜单」：月读自己的详情操作菜单，锚在封面位置。
+            menu = function(book, _cover, _cw, _ch, dimen)
+                require("desktop.detail").openMenu(self.desktop, book, dimen)
+            end,
+            -- 「KOReader 菜单」：原生文件对话框（重命名、转格式、导出高亮…）。
+            native = function(book)
+                require("desktop").nativeMenu(self.desktop, book)
+            end,
+        }
         -- 文件夹条目没有书可开，只响应单击进目录。
         local function bookOnly(action)
             if not action then return nil end
             return function(book, ...)
                 if not book.is_folder then action(book, ...) end
             end
+        end
+        -- 单击也走同一套：设置成「弹出菜单 / KOReader 菜单」时点封面直接弹，不再只是开关书。
+        if lib.tap ~= "open" and lib.tap ~= "detail" and ACTIONS[lib.tap] then
+            on_tap = bookOnly(ACTIONS[lib.tap])
         end
         lib.extra = { double = bookOnly(ACTIONS[lib.double]), hold = bookOnly(ACTIONS[lib.hold]) }
         if g.id == "folder" then
