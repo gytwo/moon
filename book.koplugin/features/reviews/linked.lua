@@ -495,7 +495,12 @@ function Linked.place(ui, entries, cache, redraw)
             for _box_idx, box in ipairs(document:getScreenBoxesFromPositions(pos[1], pos[2], true) or {}) do
                 if PageMarks.intersects(box, width, height) then boxes[#boxes + 1] = box end
             end
-            if #boxes > 0 then out[#out + 1] = { entry = entry, boxes = boxes } end
+            if #boxes > 0 then
+                -- 定位结果原本只在 cache.pos 里，长按存笔记（sheet:located）读的是 spot 上的
+                -- pos0/pos1，不写回就会提示「这句原文没法定位」。xpointer 与排版无关，写回是安全的。
+                entry.spot.pos0, entry.spot.pos1 = pos[1], pos[2]
+                out[#out + 1] = { entry = entry, boxes = boxes }
+            end
         end
     end
     if not cache.job then Linked.scheduleScan(ui, entries, cache, page, redraw) end
