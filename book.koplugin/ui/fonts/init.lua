@@ -426,6 +426,9 @@ function Fonts.getFace(font, size, faceindex)
         hash = hash,
         is_real_bold = type(Font.isRealBoldFont) == "function" and Font:isRealBoldFont(realname) or false,
         hb_features = { "+kern", "+liga" },
+        -- 与 KOReader font.lua 的 _completeFaceProperties 一致：rendertext 画粗体时会对它做算术，
+        -- 缺这个字段 → nil * 1.5 直接崩（TextViewer 渲染标注详情就踩到）。
+        embolden_half_strength = ftsize.getEmboldenHalfStrength and ftsize:getEmboldenHalfStrength(3/8) or 0,
     }
     -- 主字体直接返回自己；其余回落到 Font.fallbacks（Noto 等），由 patch 进宿主 getFace。
     face_obj.getFallbackFont = function(num)
@@ -454,6 +457,30 @@ end
 
 local _getface_patched = false
 
+--- 内置字体（`nerdfonts/symbols.ttf`、`noto/NotoSans-Regular.ttf` 等）。
+--- KOReader 的内置字体大量放在 fontdir 的**子目录**里，只判 fontdir/<name> 会把它们
+--- 漏成「非内置」，交给 Fonts.getFace 自己造 face。那条路少了宿主 _completeFaceProperties
+--- 补的 embolden_half_strength，RenderText:getGlyphByIndex 在 bolder 时就会崩在
+--- "attempt to perform arithmetic on local 'embolden_strength' (a nil value)"。
+---@param realname string|nil
+---@return boolean
+local function isBundledFont(realname)
+    if type(realname) ~= "string" or realname == "" then return false end
+    local dir = FontList.fontdir
+    if dir and Fonts.isFile(dir .. "/" .. realname) then return true end
+    -- 直接照搬宿主的匹配方式（子串 find），保证「宿主能找到的我们也交给宿主」。
+    local basename = realname:match("[^/]+$") or realname
+    local ok, list = pcall(function()
+        FontList:getFontList()
+        return FontList.fontlist
+    end)
+    if not ok or type(list) ~= "table" then return false end
+    for _idx, path in ipairs(list) do
+        if path:find(basename, 1, true) then return true end
+    end
+    return false
+end
+
 --- 内置目录仍走宿主；否则用绝对路径打开，成功直接返回。
 --- 若界面 fontmap 指向的字体已被删或损坏，自动兜底到 SAFE_UI 内置字体，避免 KOReader UI 闪退。
 --- 不再调用宿主里会因 `%1` 等抛 invalid capture index 的 :find 回落。
@@ -464,8 +491,7 @@ function Fonts.patchGetFace()
     Font.getFace = function(self, font, size, faceindex)
         font = font or (self.fontmap and self.fontmap.cfont)
         local realname = (self.fontmap and self.fontmap[font]) or font
-        local dir = FontList.fontdir
-        if type(realname) == "string" and dir and Fonts.isFile(dir .. "/" .. realname) then
+        if isBundledFont(realname) then
             return orig(self, font, size, faceindex)
         end
         local face = Fonts.getFace(font, size, faceindex)
