@@ -31,18 +31,27 @@ local RANDOM_SCOPES = {
     { value = "reading", text = _("未读 + 阅读中") },
 }
 local TAPS = {
+    { value = "none", text = _("无动作") },
     { value = "open", text = _("打开书籍") },
     { value = "detail", text = _("进入详情") },
+    { value = "menu", text = _("弹出菜单") },
+    { value = "native", text = _("KOReader 菜单") },
 }
 local MORES = {
     { value = "none", text = _("关闭") },
+    { value = "open", text = _("打开书籍") },
     { value = "detail", text = _("进入详情") },
     { value = "menu", text = _("弹出菜单") },
+    { value = "native", text = _("KOReader 菜单") },
 }
+-- 单击 / 长按 / 双击 / 更多共用这一套：「弹出菜单」是月读自己的详情操作菜单，
+-- 「KOReader 菜单」是原生文件对话框（重命名、转格式、导出高亮…），两套功能不一样。
 local EXTRA_ACTIONS = {
     { value = "none", text = _("无动作") },
     { value = "open", text = _("打开书籍") },
     { value = "detail", text = _("进入详情") },
+    { value = "menu", text = _("弹出菜单") },
+    { value = "native", text = _("KOReader 菜单") },
 }
 
 ---@param desktop table

@@ -73,12 +73,117 @@ end
 
 local function copy(src)
     local out = {}
-    for k, v in pairs(src) do out[k] = v end
+    for k, v in pairs(src) do
+        -- category / series 是多选数组，必须复制一份，否则各次回调共用同一张表。
+        if type(v) == "table" then
+            local dup = {}
+            for i, item in ipairs(v) do dup[i] = item end
+            out[k] = dup
+        else
+            out[k] = v
+        end
+    end
     return out
 end
 
 local function show(anchor, items)
     local list = List:new{ centered = true, anchor = anchor, inner_width = Theme.px(MENU_W), items = items }
+    list:show()
+    return list
+end
+
+--- 多选下拉（系列 / 标签共用）：勾选即回调刷新，不关窗。
+--- 「全部」= 清空选择；「无标签 / 无系列」和具体值互斥。
+--- multi=true 时 List 会把点击换成翻转 item.checked 并回调 on_toggle，不关窗。
+---@param anchor table
+---@param title string 「全部系列」/「全部标签」
+---@param empty_text string 「无系列（N）」/「无标签（N）」
+---@param field "series"|"category" 数组字段名
+---@param flag "unseries"|"uncategorized" 空桶标记字段名
+---@param rows table[] countsBy 结果
+---@param filter table 当前筛选条件
+---@param on_pick fun(filter: table)
+---@return table list
+local function openMulti(anchor, title, empty_text, field, flag, rows, filter, on_pick)
+    -- on_pick 会把 self.filter 换成新表，闭包里的 filter 却是打开菜单那一刻的旧表。
+    -- 不用这个可变变量跟上的话，第二次点击还按第一次的状态推算，勾选就和实际
+    -- 筛选对不上了（取消一个却把另一个勾上）。
+    local state = filter
+    local chosen = {}
+    for _idx, v in ipairs(state[field] or {}) do chosen[v] = true end
+    local items = {
+        -- 全部：字面意思，清空所有选择。
+        {
+            text = title,
+            checked = next(chosen) == nil and not state[flag],
+            value = "__all__",
+        },
+    }
+    for _idx, row in ipairs(rows or {}) do
+        local value = row[field]
+        if value == "" then
+            items[#items + 1] = {
+                text = T(empty_text, tonumber(row.count) or 0),
+                checked = state[flag] == true,
+                value = "__empty__",
+            }
+        else
+            items[#items + 1] = {
+                text = T(_("%1（%2）"), value, tonumber(row.count) or 0),
+                checked = chosen[value] == true,
+                value = value,
+            }
+        end
+    end
+    -- 先声明再赋：on_toggle 里要 refresh 自己（闭包捕获这个局部变量）。
+    local list
+    list = List:new{
+        centered = true,
+        anchor = anchor,
+        inner_width = Theme.px(MENU_W),
+        items = items,
+        multi = true,
+        on_toggle = function(value, _checked)
+            local f = copy(state)
+            if value == "__all__" then
+                -- 「全部」就是字面意思：清空所有标签选择。
+                f[field], f[flag] = nil, nil
+            elseif value == "__empty__" then
+                -- 「无标签 / 无系列」和具体值互斥：勾上它就把具体值清掉，再点取消。
+                f[field], f[flag] = nil, not f[flag] or nil
+            else
+                -- 具体值：翻转自己的勾选，其余保持不变；勾上具体值即离开空桶。
+                f[flag] = nil
+                local arr = {}
+                local hit = false
+                for _i, v in ipairs(f[field] or {}) do
+                    if v == value then
+                        hit = true          -- 原来就有，这次取消掉
+                    else
+                        arr[#arr + 1] = v
+                    end
+                end
+                if not hit then arr[#arr + 1] = value end
+                f[field] = #arr > 0 and arr or nil
+            end
+            -- 先记下新状态，再按它刷新所有勾选，最后才回调（回调会重建页面）。
+            state = f
+            local sel = {}
+            for _i, v in ipairs(f[field] or {}) do sel[v] = true end
+            for _idx, item in ipairs(items) do
+                local v = item.value
+                if v == "__all__" then
+                    item.checked = next(sel) == nil and not f[flag]
+                elseif v == "__empty__" then
+                    item.checked = f[flag] == true
+                else
+                    item.checked = sel[v] == true
+                end
+            end
+            list:refresh()
+            on_pick(f)
+        end,
+    }
     list:show()
     return list
 end
@@ -134,6 +239,28 @@ function Filter.openStatus(anchor, data, filter, on_pick)
         }
     end
     return show(anchor, items)
+end
+
+--- 系列下拉（多选）：全部 / 无系列 / 具体系列。勾选即回调，不关窗。
+---@param anchor table 按钮矩形
+---@param data table filtersAsync 返回的 data
+---@param filter table 当前筛选条件（不修改，回调拿副本）
+---@param on_pick fun(filter: table)
+---@return table list
+function Filter.openSeries(anchor, data, filter, on_pick)
+    return openMulti(anchor, _("全部系列"), _("无系列（%1）"),
+        "series", "unseries", data.series_counts, filter, on_pick)
+end
+
+--- 标签下拉（多选）：全部 / 无标签 / 具体标签。勾选即回调，不关窗。
+---@param anchor table 按钮矩形
+---@param data table filtersAsync 返回的 data
+---@param filter table 当前筛选条件（不修改，回调拿副本）
+---@param on_pick fun(filter: table)
+---@return table list
+function Filter.openTag(anchor, data, filter, on_pick)
+    return openMulti(anchor, _("全部标签"), _("无标签（%1）"),
+        "category", "uncategorized", data.tag_counts, filter, on_pick)
 end
 
 return Filter

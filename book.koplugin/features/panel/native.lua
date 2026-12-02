@@ -433,9 +433,12 @@ local function newTab(marker, icon, populate, ui)
     return tab
 end
 
---- 若不存在则向菜单注入桌面面板 Tab。
+--- 若不存在则向菜单注入桌面面板 Tab；设置里关掉就不注入。
+--- 注意：这里只能「不加」，不能删已有 Tab。setUpdateItemTable 每次打开菜单都会重建，
+--- 关掉后自然就不会再注入；删 Tab 会连带破坏同一次重建里原生菜单的其它项。
 ---@param menu table|nil
 local function injectDesktopTab(menu)
+    if not require("features.panel.setting").enabled("desktop") then return end
     local tabs = menu and menu.tab_item_table
     if type(tabs) ~= "table" then return end
     for _idx, tab in ipairs(tabs) do
@@ -444,9 +447,10 @@ local function injectDesktopTab(menu)
     table.insert(tabs, 1, newTab(DESKTOP_MARKER, DESKTOP_TAB_ICON, populateDesktop))
 end
 
---- 若不存在则注入阅读面板 Tab，并同步当前 ReaderUI。
+--- 若不存在则注入阅读面板 Tab，并同步当前 ReaderUI；设置里关掉就不注入。
 ---@param menu table|nil
 local function injectReaderTab(menu)
+    if not require("features.panel.setting").enabled("reader") then return end
     if not menu then return end
     local tabs = menu.tab_item_table
     if type(tabs) ~= "table" then return end
@@ -457,6 +461,17 @@ local function injectReaderTab(menu)
         end
     end
     table.insert(tabs, 1, newTab(READER_MARKER, READER_TAB_ICON, populateReader, menu.ui))
+end
+
+--- 面板开关改了：让菜单下次打开时按新设置重建（重建入口就是 setUpdateItemTable）。
+--- 只清掉缓存的 tab_item_table，不在这里改表结构。
+function Native.refreshMenus()
+    local reader = require("apps/reader/readerui").instance
+    local fm = require("apps/filemanager/filemanager").instance
+    for _idx, ui in ipairs({ reader, fm }) do
+        local menu = ui and ui.menu
+        if menu then menu.tab_item_table = nil end
+    end
 end
 
 --- 文件管理器抽屉 Tab：设置开启且桌面未显示时回月读桌面；桌面已开时保留原生设置页。
@@ -652,6 +667,17 @@ end
 ---@param mode "desktop"|"reader"
 ---@return boolean
 function Native.show(mode)
+    -- 面板在设置里关掉了：不注入 Tab，直接打开 KOReader 原生菜单。
+    -- 否则 switchToTab 找不到目标 Tab，会把整个顶部菜单弄成空白。
+    if not require("features.panel.setting").enabled(mode) then
+        local host = mode == "reader" and require("apps/reader/readerui").instance
+            or require("apps/filemanager/filemanager").instance
+        if host and host.menu and host.menu.onShowMenu then
+            host.menu:onShowMenu()
+            return true
+        end
+        return false
+    end
     local menu = activeMenu()
     if not menu then return false end
     -- 桌面（FileManager）菜单不注入阅读面板，阅读面板只在阅读菜单里出现。

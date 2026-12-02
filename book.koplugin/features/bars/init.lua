@@ -662,6 +662,9 @@ end
 ---@param x number
 ---@param y number
 function Bars:paintTo(bb, x, y)
+    -- 只画在真实屏幕上。页面预览（缩略图）是把页面渲染到离屏缓冲再缩小，
+    -- 那上面不画栏：否则栏的白底会盖进缩略图，预览就成了一片空白。
+    if bb ~= Screen.bb then return end
     Guard.paint("bars.paintTo", paint, self, bb, x, y)
 end
 

@@ -425,6 +425,7 @@ function ReviewMarks:marks()
     local conf = require("utils.settings").get("features.reviews")
     local style, gray, alpha, offset = MarkStyle.resolve(conf, require("features.reviews.setting").KEYS)
     local bubble = math.floor(conf.bubble_opacity * 255 / 100 + 0.5)
+    local bubble_fill = conf.bubble_fill ~= false
     for i = #self.current, 1, -1 do
         local mark = self.current[i]
         if mark.spot.total == 0 and not mark.heading then
@@ -432,6 +433,7 @@ function ReviewMarks:marks()
         else
             mark.style, mark.gray, mark.offset = style, gray, offset
             mark.alpha = mark.badge and bubble or alpha
+            mark.bubble_fill = bubble_fill
         end
     end
     return self.current

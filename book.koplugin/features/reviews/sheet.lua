@@ -118,7 +118,20 @@ end
 function Sheet:init()
     self.covers_fullscreen = require("utils.settings").get("features.reviews").display ~= "window"
     Modal.init(self)
+    -- 上滑翻页：下滑已被 Modal 用作关闭，上滑这一侧空着正好给翻页（全屏和小窗都可用）。
+    -- 只在关闭方向是下滑时注册，反之（用户把关闭设成上滑）上滑要留给关闭。
+    self._swipe_paging = self._swipe_direction == "south"
+    if self._swipe_paging then
+        self.ges_events.SwipeSheetPage = {
+            require("ui/gesturerange"):new{ ges = "swipe", range = self.dimen },
+        }
+    end
     self:measure()
+    -- 标题按来源区分（「微信读书 · 段评」「番茄小说 · 段评」），让用户知道这些评论从哪来。
+    -- 源没在注册表里（比如扩展源被停用）时 source_label 留 nil，标题退回通用「段评」。
+    local source_id = self.identity and self.identity.source_id
+    local meta = source_id and require("source.registry").meta(source_id) or nil
+    self.source_label = meta and meta.name or nil
     self.items, self.cards, self.page, self.max_idx = self.snapshot or self.reply_preview or {}, {}, 1, 0
     self.loaded = self.snapshot ~= nil or self.reply_preview ~= nil
     self.more = not self.loaded
@@ -290,7 +303,7 @@ function Sheet:card(i, avail)
     self.cards[i] = require("ui.themes.widgets.tap").wrap(card_body,
         truncated and function()
             require("ui.themes.widgets.text_viewer"):new{
-                title = (self.title or _("段评")) .. " · " .. item.author,
+                title = (self.title or self.source_label or _("段评")) .. " · " .. item.author,
                 text = body,
                 emoji = true,
                 inline_images = item.inline_images,
@@ -383,11 +396,19 @@ function Sheet:rebuild()
     end
     local pages = #self.pages
     local can_digest = not self.snapshot and #self.items > 0 and require("ai").isConfigured()
+    -- 标题：有来源名就「微信读书 · 段评 · 共 N 条」，认不出来源时退回「段评 · 共 N 条」。
+    local label = self.source_label
+    local review_title, review_title_loaded
+    if label then
+        review_title, review_title_loaded = T(_("%1 · 段评"), label), T(_("%1 · 段评 · 共 %2 条"), label, self.total)
+    else
+        review_title, review_title_loaded = _("段评"), T(_("段评 · 共 %1 条"), self.total)
+    end
     local bar = TitleBar.widget({
         width = w,
         title = self.title or self.reply_preview and T(_("回复预览（%1/%2）"), #self.items, self.total) or self.reply_page
             and (self.loaded and T(_("回复 · 共 %1 条"), self.total) or _("回复"))
-            or (self.loaded and T(_("段评 · 共 %1 条"), self.total) or _("段评")),
+            or (self.loaded and review_title_loaded or review_title),
         left_icon = can_digest and "auto_awesome" or nil,
         left_callback = can_digest and function()
             require("features.reviews.digest").run(self.spot.text, self.items)
@@ -487,6 +508,21 @@ function Sheet:turn(dir)
     self.page = target
     if self.page == #self.pages then self:load() end
     self:refresh()
+end
+
+--- 上滑翻到下一页。到末页且还有更多时由 turn 续拉，拉回来自动翻过去。
+--- 回复页、已关闭、以及末页没有更多时直接交还给 Modal（它会按关闭方向判，非关闭方向放行）。
+---@param _arg any
+---@param ges table
+---@return boolean
+function Sheet:onSwipeSheetPage(_arg, ges)
+    if not self._swipe_paging or self.closed then return false end
+    if ges.direction ~= "north" then return false end
+    -- 回复预览是同一屏里的一组列表，不翻页。
+    if self.reply_preview or self.snapshot then return false end
+    if self.page >= #self.pages and not self.more then return false end
+    self:turn(1)
+    return true
 end
 
 --- 打开某句的段评；在线取最新，离线且没缓存由源立即回错。

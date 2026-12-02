@@ -890,6 +890,19 @@ function Desktop.ensureFileManager()
     return FileManager.instance
 end
 
+--- 关掉月读桌面、交还给 FM 之前把 FM 的目录还原成书库。
+--- FM 平时停在 ko-empty（启动时为了不列整个书库而改的），关桌面后它就成了用户看到的界面，
+--- 不还原的话用户会落在空文件夹里，得手动退一级才回得到书库。
+function Desktop.releaseFileManager()
+    local FileManager = require("apps/filemanager/filemanager")
+    local fm = FileManager.instance
+    if not fm then return end
+    local lastdir = G_reader_settings:readSetting("lastdir")
+    if type(lastdir) ~= "string" or lastdir == "" then return end
+    if fm.file_chooser and fm.file_chooser.path == lastdir then return end
+    fm:showFiles(lastdir)
+end
+
 --- 在 FileManager / ReaderUI 上找月读实例。
 --- PluginLoader 用**目录名**挂模块（book.koplugin → ui.book）。目录叫错时 ui.book 是 nil，
 --- 写死 `.book` 就会 Desktop.open(nil) 崩——堆栈里那个怪插件名往往就是装错的目录名。
@@ -913,6 +926,30 @@ function Desktop.hostPlugin(ui, hint)
         end
     end
     return nil
+end
+
+--- KOReader 原生文件对话框（重命名、转格式、导出高亮等），需要文件管理器和本地文件。
+--- 与 detail.openMenu 的月读菜单是两套东西，手势动作里分别对应 native / menu。
+---@param desktop BookDesktop|nil
+---@param book Book
+function Desktop.nativeMenu(desktop, book)
+    local path = book and book.path
+    if not path or path == "" then
+        require("ui.themes.widgets.toast"):new{ text = _("本书没有本地文件") }:show()
+        return
+    end
+    local ui = desktop and desktop.plugin and desktop.plugin.ui
+    local fc = ui and ui.file_chooser
+    if not fc then
+        require("ui.themes.widgets.toast"):new{ text = _("KOReader 菜单仅在有文件管理器时可用") }:show()
+        return
+    end
+    fc:showFileDialog({
+        path = path,
+        is_file = true,
+        is_go_up = false,
+        text = book.title or book.stable_id,
+    })
 end
 
 --- FM 显示时按启动项自动开桌面，本进程只开一次；Reader 实例忽略。

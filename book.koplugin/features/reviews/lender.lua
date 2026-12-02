@@ -44,7 +44,12 @@ end
 ---@param link { source_id: string|nil }|nil
 ---@return string|nil
 function Lender.idOf(link)
-    if link and link.source_id then return link.source_id end
+    -- 关联记录来自 doc_settings / chapter_links，旧版本与异常写入路径会留下 true、空表、
+    -- 字符串之类结构不对的残留。布尔和数字不能取字段，直接索引会抛错并带崩整个进程，
+    -- 所以只有结构完整的记录才取 source_id，其余一律当没记来源，退回默认。
+    if type(link) == "table" and type(link.source_id) == "string" and link.source_id ~= "" then
+        return link.source_id
+    end
     local item = entry(nil)
     return item and item.id
 end

@@ -207,7 +207,8 @@ function Library:openGroup(value)
     if value == "" then
         self.filter[g.flag] = true
     else
-        self.filter[g.key] = value
+        -- 分类 / 系列是多选字段（数组），点进分组相当于只勾中这一项。
+        self.filter[g.key] = { value }
     end
     self:refetch()
 end
@@ -298,6 +299,36 @@ function Library:showStatus(anchor)
             return
         end
         Filter.openStatus(anchor, data, self.filter, function(filter)
+            self.filter = filter
+            self:refetch()
+        end)
+    end)
+end
+
+--- 系列下拉。
+---@param anchor table
+function Library:showSeries(anchor)
+    self:loadFilters(function(data, err)
+        if not data then
+            require("ui.themes.widgets.toast"):new{ text = err, timeout = 2 }:show()
+            return
+        end
+        Filter.openSeries(anchor, data, self.filter, function(filter)
+            self.filter = filter
+            self:refetch()
+        end)
+    end)
+end
+
+--- 标签（分类）下拉。
+---@param anchor table
+function Library:showTag(anchor)
+    self:loadFilters(function(data, err)
+        if not data then
+            require("ui.themes.widgets.toast"):new{ text = err, timeout = 2 }:show()
+            return
+        end
+        Filter.openTag(anchor, data, self.filter, function(filter)
             self.filter = filter
             self:refetch()
         end)
@@ -446,7 +477,15 @@ end
 ---@param lib table|nil CoverCell.libraryConf()（title / author 即封面下是否显示书名 / 作者）；书城不传
 ---@return table
 local function buildGrid(ctx, books, m, on_open, show_status, lib)
-    -- 文件夹条目没有详情 / 状态角标，整卡只用来进目录。
+    -- 文件夹条目（文件夹视图里的子目录）走 Rows.folder：纸片叠层 + 方框 + 册数角标，
+    -- 一眼能认出是目录。拿它当普通书渲染的话，封面是从夹内挑来的、标题又是目录名，
+    -- 结果就是一本书配了个不相干的名字，认不出来。
+    --
+    -- 对齐：书籍卡片的封面下面还有书名 / 作者行，文件夹卡片只有封面那块。
+    -- 同一个格子里上下居中会把它顶到「封面 + 标题」的正中间，看着歪。
+    -- 下方补一块等高的空白，让两者的封面顶边齐平。高度直接取网格度量里
+    -- cell_h - ch，就是 captionExtra 那份，不必重算。
+    local caption_extra = math.max(0, (m.cell_h or m.ch) - m.ch)
     local grid = VerticalGroup:new{ align = "left" }
     local rows = math.min(m.rows, math.ceil(#books / m.cols))
     for r = 1, rows do
@@ -456,10 +495,25 @@ local function buildGrid(ctx, books, m, on_open, show_status, lib)
             local book = books[(r - 1) * m.cols + c]
             if not book then break end
             if c > 1 then row[#row + 1] = HorizontalSpan:new{ width = m.gap } end
-            row[#row + 1] = CoverCell.build(
-                ctx, book, m.slot_w, m.cw, m.ch, on_open, show_status and not book.is_folder,
-                lib and lib.title, lib and lib.author, lib
-            )
+            if book.is_folder then
+                local card = Rows.folder(ctx, nil, book.title, book.count or 0,
+                    m.slot_w, m.cw, m.ch, function() on_open(book, nil, m.cw, m.ch) end)
+                if caption_extra > 0 then
+                    -- 只补下方留白，不撑高卡片本身：封面顶边与书籍封面齐平。
+                    row[#row + 1] = VerticalGroup:new{
+                        align = "left",
+                        card,
+                        VerticalSpan:new{ width = caption_extra },
+                    }
+                else
+                    row[#row + 1] = card
+                end
+            else
+                row[#row + 1] = CoverCell.build(
+                    ctx, book, m.slot_w, m.cw, m.ch, on_open, show_status,
+                    lib and lib.title, lib and lib.author, lib
+                )
+            end
         end
         grid[#grid + 1] = row
     end
@@ -530,39 +584,71 @@ end
 ---@param h number
 ---@param left table[]|fun(avail: number): table[] 函数形式：按右侧用掉后剩余的宽度构建
 ---@param right table[]|fun(compact: boolean): table[] 函数形式：放不下时以 compact=true 重建
+--- 工具条：左侧控件靠左，右侧控件靠右，中间留白撑满。
+--- 可用宽度固定成 [pad, w-pad]，和下面书本网格同一个 space.md，左右边界对齐。
+--- 排不下时依次退让：先压间距，再按 level 逐级舍按钮，最后才接受溢出。
+---@param w number
+---@param h number
+---@param left table[]|fun(level: number): table[] 函数形式按裁剪级别重建
+---@param right table[]|fun(compact: boolean, level: number): table[] 函数形式同理
 ---@return table
 local function toolbar(w, h, left, right)
     local t = Theme.current()
-    local pad, gap = Theme.px(t.space.md), Theme.px(t.space.sm)
-    local function sum(list)
-        local n = gap * math.max(0, #list - 1)
+    local pad, gap0 = Theme.px(t.space.md), Theme.px(t.space.sm)
+    local avail = math.max(1, w - pad * 2)
+    local function width(list)
+        local n = 0
         for _idx, child in ipairs(list) do n = n + child:getSize().w end
         return n
     end
-    if type(right) == "function" then
-        local build = right
-        right = build(false)
-        local lw = type(left) == "function" and 0 or sum(left)
-        if pad * 2 + gap + lw + sum(right) > w then right = build(true) end
+    --- 按某一档组装，返回左右列表、内容总宽（含压过后的间距）和该档的间距。
+    local function layout(level, compact)
+        local r = type(right) == "function" and right(compact, level) or right
+        local rw = width(r)
+        -- 左组的自适应文字（下钻时的组名）需要知道右侧占掉多少。
+        local l = type(left) == "function" and left(level, avail - rw - gap0) or left
+        local lw = width(l)
+        local sep = math.max(0, #l - 1) + math.max(0, #r - 1) + (((#l > 0) and (#r > 0)) and 1 or 0)
+        local g = gap0
+        if lw + rw + g * sep > avail and sep > 0 then
+            -- 间距只是视觉留白，先压它；压到刚好放下，最低 1px。
+            g = math.max(1, math.floor((avail - lw - rw) / sep))
+        end
+        return l, r, lw + rw + g * sep, g
     end
-    if type(left) == "function" then left = left(w - pad * 2 - gap * 2 - sum(right)) end
+    -- 从全套开始逐级舍按钮：0 全套、1 没视图、2 没随机、3 没刷新、4 没状态筛选、5 没册数。
+    -- 每档先试文字版再试图标版；到 5 还排不下就接受溢出，不再继续舍。
+    local best
+    for level = 0, 5 do
+        for _, compact in ipairs({ false, true }) do
+            local l, r, used, g = layout(level, compact)
+            best = best or { l = l, r = r, used = used, gap = g }
+            if used <= avail then
+                best = { l = l, r = r, used = used, gap = g }
+                break
+            end
+        end
+        if best.used <= avail then break end
+    end
     local bar = HorizontalGroup:new{ align = "center", HorizontalSpan:new{ width = pad } }
-    local used = pad * 2
+    local used = 0
     local function put(list)
-        for i, child in ipairs(list) do
-            if i > 1 then
-                bar[#bar + 1] = HorizontalSpan:new{ width = gap }
-                used = used + gap
+        for _idx, child in ipairs(list) do
+            if used > 0 then
+                bar[#bar + 1] = HorizontalSpan:new{ width = best.gap }
+                used = used + best.gap
             end
             bar[#bar + 1] = child
             used = used + child:getSize().w
         end
     end
-    put(left)
+    put(best.l)
     local filler = HorizontalSpan:new{ width = 0 }
     bar[#bar + 1] = filler
-    put(right)
-    filler.width = math.max(gap, w - used)
+    put(best.r)
+    -- 下限 0：内容刚好占满时 filler 不能硬撑出 gap，否则 bar 比 w 宽，
+    -- CenterContainer 会把它居中推到屏幕外，左侧就看不见了。
+    filler.width = math.max(0, avail - used)
     bar[#bar + 1] = HorizontalSpan:new{ width = pad }
     return CenterContainer:new{ dimen = Geom:new{ w = w, h = h }, bar }
 end
@@ -797,10 +883,13 @@ local function refreshButton(library)
     }
 end
 
---- 书籍视图的工具条右侧：排序、筛选、视图切换、搜索、刷新，搜索中再加清除。
+--- 书籍视图的工具条右侧：排序、筛选、搜索、刷新，有筛选时重置收尾。
+---@param compact boolean|nil 放不下文字时换成纯图标
+---@param level number|nil 空间不足时的裁剪级别：>=3 去掉刷新，>=4 再去掉状态筛选
 ---@return table[]
-function Library:bookTools(compact)
-    local sort_btn, status_btn
+function Library:bookTools(compact, level)
+    level = level or 0
+    local sort_btn, status_btn, series_btn, tag_btn
     if compact then
         sort_btn = Button:new{
             icon = "sort", variant = "ghost", size = "small",
@@ -809,6 +898,14 @@ function Library:bookTools(compact)
         status_btn = Button:new{
             icon = "filter_list", variant = "ghost", size = "small",
             callback = function() self:showStatus(status_btn.dimen) end,
+        }
+        series_btn = Button:new{
+            icon = "collections_bookmark", variant = "ghost", size = "small",
+            callback = function() self:showSeries(series_btn.dimen) end,
+        }
+        tag_btn = Button:new{
+            icon = "tag", variant = "ghost", size = "small",
+            callback = function() self:showTag(tag_btn.dimen) end,
         }
     else
         sort_btn = Button:new{
@@ -819,29 +916,79 @@ function Library:bookTools(compact)
             text = Filter.status(self.filter).text, icon = "arrow_drop_down", trailing = true, size = "small",
             callback = function() self:showStatus(status_btn.dimen) end,
         }
+        -- 多选：按钮文字固定显示名目，具体选了哪些看下拉里的勾选。
+        series_btn = Button:new{
+            text = _("系列"), icon = "arrow_drop_down", trailing = true, size = "small",
+            callback = function() self:showSeries(series_btn.dimen) end,
+        }
+        tag_btn = Button:new{
+            text = _("标签"), icon = "arrow_drop_down", trailing = true, size = "small",
+            callback = function() self:showTag(tag_btn.dimen) end,
+        }
     end
-    local tools = {
-        sort_btn,
-        status_btn,
-        Button:new{
-            icon = self.view == "list" and "grid_view" or "view_list", variant = "ghost", size = "small",
-            callback = function() self:toggleView() end,
-        },
-        Button:new{ icon = "search", variant = "ghost", size = "small", callback = function() self:showSearch() end },
-        refreshButton(self),
-    }
-    if self.total > 0 and MoonSettings.get("ui").library_random then
-        table.insert(tools, 3, Button:new{
-            icon = "casino", variant = "ghost", size = "small", callback = function() self:openRandom() end,
-        })
-    end
-    if self.filter.search then
+    -- 右侧：排序 → 状态 → 系列 → 标签 → 搜索 → 刷新，有筛选时重置收尾（对齐 v0.7.3）。
+    -- 空间不够时按 level 依次舍掉：>=4 先没状态筛选，>=3 再没刷新。
+    local tools = {}
+    tools[#tools + 1] = sort_btn
+    if level < 4 then tools[#tools + 1] = status_btn end
+    tools[#tools + 1] = series_btn
+    tools[#tools + 1] = tag_btn
+    tools[#tools + 1] = Button:new{ icon = "search", variant = "ghost", size = "small",
+        callback = function() self:showSearch() end }
+    if level < 3 then tools[#tools + 1] = refreshButton(self) end
+    -- 有筛选才给「重置」：一键清掉状态 / 系列 / 标签 / 搜索等全部条件，回到全量列表。
+    -- 它涵盖原来单独的「清除搜索」，所以那个按钮不再单列。
+    if self:hasFilters() then
         tools[#tools + 1] = Button:new{
-            icon = "search_off", variant = "ghost", size = "small",
-            callback = function() self:applySearch("") end,
+            icon = "reset_shutter_speed", variant = "ghost", size = "small",
+            callback = function() self:resetFilters() end,
         }
     end
     return tools
+end
+
+--- 书籍视图工具条左侧的图标按钮：随机（按设置决定是否出现）、视图切换。
+--- 放到左边是为了给右边的筛选项腾地方：四个下拉加搜索 / 刷新 / 重置在窄屏上会挤爆。
+---@param level number|nil 空间不足时的裁剪级别：>=1 去掉视图，>=2 去掉随机
+---@return table[]
+function Library:viewTools(level)
+    level = level or 0
+    local tools = {}
+    if level < 2 and self.total > 0 and MoonSettings.get("ui").library_random then
+        tools[#tools + 1] = Button:new{
+            icon = "casino", variant = "ghost", size = "small",
+            callback = function() self:openRandom() end,
+        }
+    end
+    if level < 1 then
+        tools[#tools + 1] = Button:new{
+            icon = self.view == "list" and "grid_view" or "view_list", variant = "ghost", size = "small",
+            callback = function() self:toggleView() end,
+        }
+    end
+    return tools
+end
+
+--- 一键清空所有筛选（含搜索词），回到未筛选的全量列表。排序不动。
+function Library:resetFilters()
+    -- 逐个字段置 nil 保留表本身：别处可能持有同一个 filter 引用。
+    for _idx, key in ipairs({ "search", "category", "uncategorized", "series", "unseries",
+        "author", "unauthor", "read_status", "downloaded", "hidden", "source_id" }) do
+        self.filter[key] = nil
+    end
+    self:refetch()
+end
+
+--- 是否还有任何筛选生效（决定要不要给「重置」按钮）。
+---@return boolean
+function Library:hasFilters()
+    local f = self.filter
+    return (f.search and f.search ~= "")
+        or f.category ~= nil or f.uncategorized ~= nil
+        or f.series ~= nil or f.unseries ~= nil
+        or f.author ~= nil or f.unauthor ~= nil
+        or f.read_status ~= nil or f.downloaded ~= nil or f.hidden ~= nil
+        or f.source_id ~= nil
 end
 
 --- 图书馆页面：页签 + 工具条 + 分组列表 / 书籍（网格或列表）+ 翻页。
@@ -912,21 +1059,35 @@ function Library:buildPage(ctx)
     local g = self:currentGroup()
     local dir = g.id == "folder" and self:currentDir()
     -- 下钻中（分组里 / 文件夹非根）：「上级」+ 当前名，返回与返回键同一条路。
-    local name = g.key and (self.filter[g.key] or g.empty)
+    -- 分类 / 系列是多选数组，点进分组时只勾了一项，取第一项当标题。
+    local gv = g.key and self.filter[g.key]
+    if type(gv) == "table" then gv = gv[1] end
+    local name = (g.key and (gv or g.empty))
         or dir and dir ~= localRoot() and (dir:match("([^/]+)$") or dir)
-    local left
+    local left, right
     if name then
+        -- 下钻中：上级键 + 当前组名，右侧放筛选工具。
         local back = Button:new{
             icon = "arrow_back", variant = "ghost", size = "small",
             callback = function() self:onBack() end,
         }
-        left = function(avail)
-            local room = avail - back:getSize().w - Theme.px(t.space.sm)
+        -- 组名宽度按剩余空间自适应（avail 由 toolbar 传入，已扣掉右侧工具）。
+        left = function(_level, avail)
+            local room = (avail or 0) - back:getSize().w - Theme.px(t.space.sm)
             return { back, Text.line("body", name, { bold = true, color = t.color.accent,
                 width = math.max(Theme.px(t.space.md), room) }) }
         end
     else
-        left = { Text.line("caption", T(dir and _("%1 项") or _("%1 本书"), self.total), muted) }
+        -- 左边：册数 + 随机 / 视图切换（按 level 可能被逐级舍掉）。
+        left = function(level)
+            local list = {}
+            if level < 5 then
+                list[#list + 1] = Text.line("caption",
+                    T(dir and _("%1 项") or _("%1 本书"), self.total), muted)
+            end
+            for _idx, btn in ipairs(self:viewTools(level)) do list[#list + 1] = btn end
+            return list
+        end
     end
     local state = self.state or {}
     local books = state.books
@@ -962,13 +1123,28 @@ function Library:buildPage(ctx)
         local lib = CoverCell.libraryConf()
         local on_tap = on_open
         if lib.tap_detail then on_tap = function(book) on_detail(book) end end
-        local ACTIONS = { open = on_open, detail = function(book) on_detail(book) end }
+        local ACTIONS = {
+            open = on_open,
+            detail = function(book) on_detail(book) end,
+            -- 「弹出菜单」：月读自己的详情操作菜单，锚在封面位置。
+            menu = function(book, _cover, _cw, _ch, dimen)
+                require("desktop.detail").openMenu(self.desktop, book, dimen)
+            end,
+            -- 「KOReader 菜单」：原生文件对话框（重命名、转格式、导出高亮…）。
+            native = function(book)
+                require("desktop").nativeMenu(self.desktop, book)
+            end,
+        }
         -- 文件夹条目没有书可开，只响应单击进目录。
         local function bookOnly(action)
             if not action then return nil end
             return function(book, ...)
                 if not book.is_folder then action(book, ...) end
             end
+        end
+        -- 单击也走同一套：设置成「弹出菜单 / KOReader 菜单」时点封面直接弹，不再只是开关书。
+        if lib.tap ~= "open" and lib.tap ~= "detail" and ACTIONS[lib.tap] then
+            on_tap = bookOnly(ACTIONS[lib.tap])
         end
         lib.extra = { double = bookOnly(ACTIONS[lib.double]), hold = bookOnly(ACTIONS[lib.hold]) }
         if g.id == "folder" then
@@ -980,7 +1156,7 @@ function Library:buildPage(ctx)
         body = buildGrid(ctx, books, m, on_tap, true, lib)
     end
     ---@type function|table
-    local right = function(compact) return self:bookTools(compact) end
+    local right = function(compact, level) return self:bookTools(compact, level) end
     if g.id == "folder" then
         right = {
             Button:new{ icon = "search", variant = "ghost", size = "small", callback = function() self:showSearch() end },
@@ -1058,9 +1234,9 @@ function Library:query()
         page = self.page,
         page_size = self.page_size,
         search = f.search or "",
-        category = f.category or "",
+        category = f.category,
         uncategorized = not not f.uncategorized,
-        series = f.series or "",
+        series = f.series,
         unseries = not not f.unseries,
         author = f.author or "",
         unauthor = not not f.unauthor,

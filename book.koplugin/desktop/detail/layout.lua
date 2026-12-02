@@ -22,6 +22,8 @@ local ACTIONS = {
     scrape = "startScrape",
     download = "chooseCacheRange",
     download_book = "downloadBook",
+    export_epub = "exportEpub",
+    refresh_meta = "refreshMeta",
     read = "toggleRead",
     unread = "toggleRead",
     clear_cache = "clearCache",
@@ -86,7 +88,8 @@ function Detail:updateView()
     local owner = bookOwnerSource(self.book, self.source)
     local tools, primary = {}, nil
     if self.origin == "store" then
-        primary = self:storePrimary()
+        -- 书城页也有「⋯」：属主源能按章缓存时给「导出 EPUB」。
+        primary, tools = self:storePrimary()
     else
         tools, primary = Detail.actionPlan(self.book, owner, self:readingTarget() or false)
         if primary then primary.callback = function() self:openBook() end end

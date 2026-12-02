@@ -34,9 +34,18 @@ function Detail:storeReadableBook()
 end
 
 --- 书城详情主按钮：未入库「加入书库」；已在架 / 刚加入成功则「开始阅读」。
----@return table
+--- 书城详情主按钮：未入库「加入书库」；已在架则「开始阅读」。仅在可导出时附带「导出 EPUB」。
+---@return table primary, table[] tools
 function Detail:storePrimary()
     local readable = self:storeReadableBook()
+    local tools = {}
+    -- 只在当前书籍的属主源支持按章缓存时才加上导出按钮。
+    -- 书城条目（zlib / opds）的 source_id 指向 store 门面而不是 BookSource，
+    -- resolve 不出来会退到当前活跃源，于是「番茄活跃时看 zlib 书」也会冒出导出按钮，
+    -- 点下去还会拿番茄的目录去查。这类书直接没有属主源，不出按钮。
+    if not storeBackend(self.book) and Cache.supported(readable or self.book, self.source) then
+        tools[#tools + 1] = { id = "export_epub", icon = "book", text = _("导出 EPUB") }
+    end
     if readable then
         local pct = Book.pct(readable)
         return {
@@ -44,14 +53,14 @@ function Detail:storePrimary()
             icon = "play_arrow",
             text = pct > 0 and pct < 100 and _("继续阅读") or _("开始阅读"),
             callback = function() self:openBook() end,
-        }
+        }, tools
     end
     return {
         id = "install",
         icon = "add",
         text = _("加入书库"),
         callback = function() self:installStoreBook() end,
-    }
+    }, tools
 end
 
 --- 续读目标按详情页缓存：updateView 与 openBook 复用，一次打开只算一次。
@@ -367,6 +376,8 @@ function Detail.actionPlan(book, owner, target)
     local cached = can_read and Store.isCached(book)
     if can_read and owner.type == "chapter" and type(owner.cacheAllChaptersAsync) == "function" then
         tools[#tools + 1] = { id = "download", icon = "download", text = _("下载") }
+        -- 按章书源都可以导出：导出前会先把缺的章补进缓存，再打包成标准 EPUB。
+        tools[#tools + 1] = { id = "export_epub", icon = "book", text = _("导出 EPUB") }
     elseif can_read and not cached and owner.type == "book" and book.source_id and book.stable_id
         and not require("book.books_db").isDownloaded(book.source_id, book.stable_id, false) then
         tools[#tools + 1] = { id = "download_book", icon = "download", text = _("下载") }
@@ -376,6 +387,14 @@ function Detail.actionPlan(book, owner, target)
     end
     if owner and type(owner.bookReviewsAsync) == "function" then
         tools[#tools + 1] = { id = "reviews", icon = "forum", text = _("书评") }
+    end
+    -- 纯本地书：单本重读文件内嵌元数据（作者 / 丛书 / 分类关键词 / 简介）。
+    -- WebDAV 书内容在远端，不该在这里开本地文件；用书级 isRemote 判断，
+    -- 配置了 WebDAV 源之后仍按本地绝对路径登记的书照旧给按钮。
+    if owner and owner.type == "book" and book.source_id == "local" and book.stable_id
+        and type(owner.refreshBookMetaAsync) == "function"
+        and not require("source.local.client").isRemote(book.stable_id) then
+        tools[#tools + 1] = { id = "refresh_meta", icon = "refresh", text = _("刷新") }
     end
     if book.source_id and book.stable_id then
         if tonumber(book.read_state) == 1 then
@@ -474,6 +493,212 @@ function Detail:startScrape()
     end, self)
 end
 
+--- 单本重读文件内嵌元数据（只写 embedded 层，不动用户手改的 user 层）。
+function Detail:refreshMeta()
+    local book = self.book
+    local owner = bookOwnerSource(book, self.source)
+    if not owner or type(owner.refreshBookMetaAsync) ~= "function" then
+        Toast:new{ text = _("当前数据源不支持") }:show()
+        return
+    end
+    Toast:new{ text = _("正在读取内嵌元数据…"), timeout = 1 }:show()
+    owner:refreshBookMetaAsync(book.stable_id, function(ok, err)
+        if not ok then
+            Toast:new{ text = err or _("读取失败") }:show()
+            return
+        end
+        Toast:new{ text = _("元数据已刷新"), timeout = 1.5 }:show()
+        if not self.closed then self:reload() end
+    end)
+end
+
+--- 导出为 EPUB：先把缺的章补进缓存，再用缓存的章节文件打包。
+--- 不改变原有的章节下载逻辑，只是复用 cacheAllChaptersAsync 把章节补齐。
+function Detail:exportEpub()
+    if self.closed then return end
+    local book = self.book
+    -- 书城条目（zlib / opds）没有 BookSource 属主：resolve 不出来就会退到当前活跃源，
+    -- 拿别的源的目录去查这本书，只会得到「目录为空」。这里直接拒掉。
+    if storeBackend(book) then
+        Toast:new{ text = _("书城条目请先加入书库再导出"), timeout = 2 }:show()
+        return
+    end
+    local source = bookOwnerSource(book, self.source)
+    if not source or type(source.cacheAllChaptersAsync) ~= "function" then
+        Toast:new{ text = _("当前数据源不支持导出"), timeout = 2 }:show()
+        return
+    end
+    -- 目录可能还没落地（没进过库、也没打开过），先拉一次再导出。
+    local toc = require("source.toc").read(book.source_id, book.stable_id)
+    if not toc or #toc == 0 then
+        if type(source.loadTocAsync) ~= "function" then
+            Toast:new{ text = _("目录为空，请先打开一次本书"), timeout = 2 }:show()
+            return
+        end
+        local ProgressDialog = require("ui/themes/widgets/progress_dialog")
+        local dlg = ProgressDialog:new{
+            title = _("导出 EPUB"),
+            text = _("正在获取目录..."),
+            dismissable = false,
+        }
+        dlg:show()
+        local identity = { source_id = book.source_id, stable_id = book.stable_id, book = book, source = source }
+        source:loadTocAsync(identity, function(t, err)
+            dlg:close()
+            if not t or #t == 0 then
+                Toast:new{ text = err or _("目录为空，无法导出"), timeout = 3 }:show()
+                return
+            end
+            self:_do_export(book, source, t)
+        end)
+        return
+    end
+    self:_do_export(book, source, toc)
+end
+
+--- 确认输出位置后入队：补全章节 → 打包。漏章时让用户选重试还是跳过。
+function Detail:_do_export(book, source, toc)
+    local home_dir = G_reader_settings:readSetting("home_dir") or "/mnt/onboard"
+    local safe_title = (book.title or book.stable_id):gsub("[/\\:%*%?\"<>|]", "_")
+    local output_path = home_dir .. "/" .. safe_title .. ".epub"
+
+    Confirm:new{
+        text = T(_("导出前会自动检查并补全缺失的章节（共 %1 章，已下载的会跳过）。\n\n导出位置：%2\n\n是否继续？"),
+            #toc, output_path),
+        ok_text = _("开始导出"),
+        ok_callback = function()
+            os.execute("mkdir -p " .. string.format("%q", home_dir))
+
+            require("workers.ui.task_dialog").start{
+                key = "export\0" .. book.source_id .. "\0" .. book.stable_id,
+                kind = "cache",
+                title = book.title or book.stable_id,
+                restartable = true,
+                run = function(report, done)
+                    local identity = { source_id = book.source_id, stable_id = book.stable_id, book = book, source = source }
+                    report(_("检查缺失章节..."), 0, #toc)
+                    local cache_job = source:cacheAllChaptersAsync(identity, function(cached, total)
+                        report(_("补全章节"), cached, total)
+                    end, function(ok, cached, err, total, failed, failed_idx)
+                        if failed > 0 then
+                            local shown = {}
+                            for i = 1, math.min(#(failed_idx or {}), 10) do shown[#shown + 1] = failed_idx[i] end
+                            local failed_str = table.concat(shown, _("、"))
+                                .. (#(failed_idx or {}) > 10 and "…" or "")
+                            Confirm:new{
+                                text = T(_("有 %1 章下载失败（章号：%2）。\n\n是重试补全，还是跳过并导出当前已有章节？"),
+                                    failed, failed_str),
+                                ok_text = _("重试"),
+                                ok_callback = function()
+                                    local retry_job = source:cacheAllChaptersAsync(identity, function(c, t)
+                                        report(_("重新补全章节"), c, t)
+                                    end, function()
+                                        report(_("准备打包..."), 0, 1)
+                                        self:runEpubWorker(book, toc, output_path, report, done)
+                                    end)
+                                    if cache_job and cache_job.cancel then cache_job.cancel = retry_job.cancel end
+                                end,
+                                cancel_text = _("跳过并导出"),
+                                cancel_callback = function()
+                                    report(_("准备打包..."), 0, 1)
+                                    self:runEpubWorker(book, toc, output_path, report, done)
+                                end,
+                            }:show()
+                        else
+                            report(_("准备打包..."), 0, 1)
+                            self:runEpubWorker(book, toc, output_path, report, done)
+                        end
+                    end)
+                    return {
+                        cancel = function()
+                            if cache_job and cache_job.cancel then cache_job.cancel() end
+                        end,
+                    }
+                end,
+                on_done = function(result)
+                    if result.ok then
+                        -- 导出的书归到同名 KOReader 收藏夹，方便在原生文件管理器里找。
+                        pcall(function()
+                            local ReadCollection = require("readcollection")
+                            local COLLECTION_NAME = book.source_id or _("导出")
+                            if not ReadCollection.coll then ReadCollection:_read() end
+                            if not ReadCollection.coll[COLLECTION_NAME] then
+                                ReadCollection:addCollection(COLLECTION_NAME)
+                            end
+                            if not ReadCollection:isFileInCollection(result.path, COLLECTION_NAME) then
+                                ReadCollection:addItem(result.path, COLLECTION_NAME)
+                                ReadCollection:write({ [COLLECTION_NAME] = true })
+                            end
+                        end)
+                        Confirm:new{
+                            text = T(_("导出成功：\n%1\n\n是否立即打开阅读？"), result.path),
+                            ok_text = _("立即阅读"),
+                            ok_callback = function()
+                                require("desktop.open").book(self.plugin, {
+                                    source_id = "local",
+                                    stable_id = result.path,
+                                    path = result.path,
+                                    title = book.title,
+                                })
+                            end,
+                            cancel_text = _("关闭"),
+                        }:show()
+                    else
+                        Toast:new{ text = T(_("导出失败：%1"), result.error or _("未知错误")), timeout = 4 }:show()
+                    end
+                end,
+            }
+        end,
+        cancel_text = _("取消"),
+    }:show()
+end
+
+--- 子进程打包：章节文件与元数据交给 book.epub_worker。
+function Detail:runEpubWorker(book, toc, output_path, report, done)
+    local Paths = require("utils.paths")
+    local Job = require("workers.job")
+    local book_dir = Paths.bookWorkDir(book.stable_id, book.source_id)
+    local BookDB = require("book.books_db")
+    local full_row = BookDB.get(book.source_id, book.stable_id)
+    local meta = (full_row and full_row.meta) or book.meta or {}
+
+    local task = {
+        book = {
+            stable_id = book.stable_id,
+            source_id = book.source_id,
+            title = book.title or (full_row and full_row.title),
+            authors = book.authors or (full_row and full_row.authors),
+            intro = book.intro or (full_row and full_row.intro),
+            category = book.category or (full_row and full_row.category),
+            series = book.series or (full_row and full_row.series),
+            tags = meta.tags,
+            language = meta.language or "zh",
+            publisher = meta.publisher,
+            published = meta.published,
+            isbn = meta.isbn,
+        },
+        toc = toc,
+        output_path = output_path,
+        book_dir = book_dir,
+        container_xml = [[<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>]],
+        css = "body{line-height:1.7;margin:5%;}p{text-indent:2em;margin:.45em 0;}img{max-width:100%;}",
+    }
+
+    Job.run(function()
+        return require("book.epub_worker").run(task)
+    end, {
+        name = "export_epub",
+        kind = "light",
+        timeout = 300,
+        on_done = done,
+        on_failed = function(err)
+            done({ ok = false, error = tostring(err) })
+        end,
+    })
+end
 
 
 end
