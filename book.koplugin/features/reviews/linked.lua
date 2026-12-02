@@ -335,29 +335,41 @@ local function scan(ui, entries, cache, p)
     local prev, cur = pageText(ui, p - 1, page, count), pageText(ui, p, page, count)
     local raw = prev .. cur .. pageText(ui, p + 1, page, count)
     local cur0, cur1 = #prev + 1, #prev + #cur
-    local text, from, to = squash(raw)
+    local squashed, from, to = squash(raw)
     local result = { found = {}, why = {} }
     for i, entry in ipairs(entries) do
         local spot = entry.spot
-        local needle = squash(spot.text)
-        local s, e = nil, nil
-        if not cache.pos[spot] and #needle >= MIN_BYTES then s, e = text:find(needle, 1, true) end
-        if s and from[s] <= cur1 and to[e] >= cur0 then
-            if text:find(needle, s + 1, true) then
-                result.why[i] = "ambiguous"
+        if not cache.pos[spot] then
+            -- 段落级热点（带条数气泡，如番茄）在源侧补的是整段原文，不是评论划的那一句。
+            -- 走原文直查：squash 会剔掉标点，pos1 停在末字，气泡就压在句号上；
+            -- 原文查找让 pos1 自然落在段末标点之后。句子级热点（微信）仍走 squash。
+            local needle, haystack, origin
+            if spot.badge then
+                needle, haystack, origin = spot.text, raw, nil
             else
-                for _match_idx, match in ipairs(document:findText(raw:sub(from[s], to[e]), 0, 0, false, nil, false, 10) or {}) do
-                    if document:getPageFromXPointer(match.start) <= p and document:getPageFromXPointer(match["end"]) >= p then
-                        result.found[i] = { match.start, match["end"] }
-                        break
-                    end
-                end
-                if not result.found[i] then result.why[i] = "findText miss" end
+                needle, haystack, origin = squash(spot.text), squashed, from
             end
-        elseif not s and not cache.pos[spot] and #needle >= MIN_BYTES then
-            -- 开头对上、整句对不上：两版文字有出入（错字、增删），记下好比对。
-            local hs = text:find(needle:sub(1, MIN_BYTES), 1, true)
-            if hs and from[hs] <= cur1 then result.why[i] = "differs" end
+            local s, e = nil, nil
+            if #needle >= MIN_BYTES then s, e = haystack:find(needle, 1, true) end
+            local s0 = s and (origin and origin[s] or s)
+            local e0 = e and (origin and to[e] or e)
+            if s and s0 <= cur1 and e0 >= cur0 then
+                if haystack:find(needle, e + 1, true) then
+                    result.why[i] = "ambiguous"
+                else
+                    for _match_idx, match in ipairs(document:findText(raw:sub(s0, e0), 0, 0, false, nil, false, 10) or {}) do
+                        if document:getPageFromXPointer(match.start) <= p and document:getPageFromXPointer(match["end"]) >= p then
+                            result.found[i] = { match.start, match["end"] }
+                            break
+                        end
+                    end
+                    if not result.found[i] then result.why[i] = "findText miss" end
+                end
+            elseif not s and #needle >= MIN_BYTES then
+                -- 开头对上、整句对不上：两版文字有出入（错字、增删），记下好比对。
+                local hs = haystack:find(needle:sub(1, MIN_BYTES), 1, true)
+                if hs and (origin and from[hs] or hs) <= cur1 then result.why[i] = "differs" end
+            end
         end
     end
     return result

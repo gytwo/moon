@@ -401,9 +401,13 @@ local BUBBLE_SCALE = 0.55
 ---@param radius number
 ---@param tail number 尖角伸出长度
 ---@param alpha integer|nil 0–255
-local function paintBubbleShape(bb, x, y, w, h, radius, tail, alpha)
+---@param fill_bg boolean|nil 是否填白底；false 只描边、透出背景
+local function paintBubbleShape(bb, x, y, w, h, radius, tail, alpha, fill_bg)
     local Blitbuffer = require("ffi/blitbuffer")
-    local dark = 0x88
+    -- 边框与文字同一个深灰：0x88 在墨水屏上和正文对比太小，气泡看着发虚。
+    local dark = 0x20
+    -- 缺省填白底（旧行为），显式 false 才只描边。
+    if fill_bg == nil then fill_bg = true end
     local fade = alpha and alpha < 255
     local cx, cy = x + w / 2, y + h / 2
     local hx, hy = w / 2 - radius, h / 2 - radius
@@ -415,7 +419,7 @@ local function paintBubbleShape(bb, x, y, w, h, radius, tail, alpha)
             local d = math.sqrt(math.max(qx, 0) ^ 2 + math.max(qy, 0) ^ 2) + math.min(math.max(qx, qy), 0) - radius
             local dd = (math.abs(fx - x) + math.abs(fy - cy) - tail) / 1.4142
             if dd < d then d = dd end
-            local fill = math.min(1, math.max(0, 0.5 - d))
+            local fill = fill_bg and math.min(1, math.max(0, 0.5 - d)) or 0
             local line = math.min(1, math.max(0, 1 - math.abs(d)))
             if fill > 0 or line > 0 then
                 local base = bb:getPixel(px, py):getColor8().a
@@ -472,12 +476,13 @@ end
 ---@param text string
 ---@param body_size number|nil 正文字号；气泡字号取其 BUBBLE_SCALE，缺省按行高估
 ---@param alpha integer|nil 气泡不透明度 0–255
+---@param fill_bg boolean|nil 是否填白底；false 只描边、透出背景（见设置「气泡填充底色」）
 ---@return table rect
-local function bubble(bb, box, text, body_size, alpha)
+local function bubble(bb, box, text, body_size, alpha, fill_bg)
     local label = require("ui/widget/textwidget"):new{
         text = text,
         face = require("ui/font"):getFace("cfont", math.max(6, math.floor(body_size and body_size * BUBBLE_SCALE or box.h * 0.2))),
-        fgcolor = require("ffi/blitbuffer").Color8(0x88),
+        fgcolor = require("ffi/blitbuffer").Color8(0x20),
     }
     local size = label:getSize()
     -- 数字字形只占文本框的 0.165~0.67（中心在 0.42），按字形而不是文本框居中
@@ -489,8 +494,11 @@ local function bubble(bb, box, text, body_size, alpha)
     local x = math.min(box.x + box.w + 2 + tail, bb:getWidth() - w - 2)
     local cy = box.y + math.floor(box.h / 2)
     local y = cy - math.floor(h / 2)
-    paintBubbleShape(bb, x, y, w, h, radius, tail, alpha)
-    paintLabel(bb, label, x + pad, cy - math.floor(size.h * 0.42 + 0.5), alpha)
+    paintBubbleShape(bb, x, y, w, h, radius, tail, alpha, fill_bg ~= false)
+    -- 文本框比字形高，字形在文本框里偏上，直接按框居中会让字形偏下；
+    -- 用字形中心对齐气泡框中心。
+    local text_y = y + math.floor((h - glyph) / 2) - math.floor(size.h * 0.22)
+    paintLabel(bb, label, x + pad, text_y, alpha)
     label:free()
     return { x = x - tail, y = y, w = w + tail, h = h }
 end
@@ -513,7 +521,7 @@ local function section(bb, box, mark, body_size)
     local title = { x = box.x + gap, y = box.y + gap, w = dimen.w + gap, h = dimen.h }
     label:paintTo(bb, title.x, title.y)
     label:free()
-    bubble(bb, title, mark.badge, body_size, mark.alpha)
+    bubble(bb, title, mark.badge, body_size, mark.alpha, mark.bubble_fill)
     return { x = box.x, y = box.y, w = box.w, h = gap + dimen.h + gap }
 end
 
@@ -559,7 +567,7 @@ local function drawGroup(group, bb, delta, thick, painted, body_size)
         local pieces
         if item.badge then
             pieces = { item.mark.heading and section(bb, item.badge, item.mark, body_size)
-                or bubble(bb, item.badge, item.mark.badge, body_size, item.mark.alpha) }
+                or bubble(bb, item.badge, item.mark.badge, body_size, item.mark.alpha, item.mark.bubble_fill) }
         else
             pieces = item.pieces
             for _piece_idx, piece in ipairs(pieces) do underline(bb, piece, item.mark, delta, thick) end
