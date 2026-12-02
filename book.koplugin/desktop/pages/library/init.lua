@@ -446,7 +446,9 @@ end
 ---@param lib table|nil CoverCell.libraryConf()（title / author 即封面下是否显示书名 / 作者）；书城不传
 ---@return table
 local function buildGrid(ctx, books, m, on_open, show_status, lib)
-    -- 文件夹条目没有详情 / 状态角标，整卡只用来进目录。
+    -- 文件夹条目（文件夹视图里的子目录）走 Rows.folder：纸片叠层 + 方框 + 册数角标，
+    -- 一眼能认出是目录。拿它当普通书渲染的话，封面是从夹内挑来的、标题又是目录名，
+    -- 结果就是一本书配了个不相干的名字，认不出来。
     local grid = VerticalGroup:new{ align = "left" }
     local rows = math.min(m.rows, math.ceil(#books / m.cols))
     for r = 1, rows do
@@ -456,10 +458,15 @@ local function buildGrid(ctx, books, m, on_open, show_status, lib)
             local book = books[(r - 1) * m.cols + c]
             if not book then break end
             if c > 1 then row[#row + 1] = HorizontalSpan:new{ width = m.gap } end
-            row[#row + 1] = CoverCell.build(
-                ctx, book, m.slot_w, m.cw, m.ch, on_open, show_status and not book.is_folder,
-                lib and lib.title, lib and lib.author, lib
-            )
+            if book.is_folder then
+                row[#row + 1] = Rows.folder(ctx, nil, book.title, book.count or 0,
+                    m.slot_w, m.cw, m.ch, function() on_open(book, nil, m.cw, m.ch) end)
+            else
+                row[#row + 1] = CoverCell.build(
+                    ctx, book, m.slot_w, m.cw, m.ch, on_open, show_status,
+                    lib and lib.title, lib and lib.author, lib
+                )
+            end
         end
         grid[#grid + 1] = row
     end
