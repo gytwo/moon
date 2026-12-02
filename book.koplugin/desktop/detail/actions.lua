@@ -34,9 +34,18 @@ function Detail:storeReadableBook()
 end
 
 --- 书城详情主按钮：未入库「加入书库」；已在架 / 刚加入成功则「开始阅读」。
----@return table
+--- 书城详情主按钮：未入库「加入书库」；已在架则「开始阅读」。仅在可导出时附带「导出 EPUB」。
+---@return table primary, table[] tools
 function Detail:storePrimary()
     local readable = self:storeReadableBook()
+    local tools = {}
+    -- 只在当前书籍的属主源支持按章缓存时才加上导出按钮。
+    -- 书城条目（zlib / opds）的 source_id 指向 store 门面而不是 BookSource，
+    -- resolve 不出来会退到当前活跃源，于是「番茄活跃时看 zlib 书」也会冒出导出按钮，
+    -- 点下去还会拿番茄的目录去查。这类书直接没有属主源，不出按钮。
+    if not storeBackend(self.book) and Cache.supported(readable or self.book, self.source) then
+        tools[#tools + 1] = { id = "export_epub", icon = "book", text = _("导出 EPUB") }
+    end
     if readable then
         local pct = Book.pct(readable)
         return {
@@ -44,14 +53,14 @@ function Detail:storePrimary()
             icon = "play_arrow",
             text = pct > 0 and pct < 100 and _("继续阅读") or _("开始阅读"),
             callback = function() self:openBook() end,
-        }
+        }, tools
     end
     return {
         id = "install",
         icon = "add",
         text = _("加入书库"),
         callback = function() self:installStoreBook() end,
-    }
+    }, tools
 end
 
 --- 续读目标按详情页缓存：updateView 与 openBook 复用，一次打开只算一次。
@@ -481,6 +490,12 @@ end
 function Detail:exportEpub()
     if self.closed then return end
     local book = self.book
+    -- 书城条目（zlib / opds）没有 BookSource 属主：resolve 不出来就会退到当前活跃源，
+    -- 拿别的源的目录去查这本书，只会得到「目录为空」。这里直接拒掉。
+    if storeBackend(book) then
+        Toast:new{ text = _("书城条目请先加入书库再导出"), timeout = 2 }:show()
+        return
+    end
     local source = bookOwnerSource(book, self.source)
     if not source or type(source.cacheAllChaptersAsync) ~= "function" then
         Toast:new{ text = _("当前数据源不支持导出"), timeout = 2 }:show()
@@ -521,7 +536,8 @@ function Detail:_do_export(book, source, toc)
     local output_path = home_dir .. "/" .. safe_title .. ".epub"
 
     Confirm:new{
-        text = T(_("导出前会自动检查并补全缺失的章节（已下载的会跳过）。\n\n导出位置：%1\n\n是否继续？"), output_path),
+        text = T(_("导出前会自动检查并补全缺失的章节（共 %1 章，已下载的会跳过）。\n\n导出位置：%2\n\n是否继续？"),
+            #toc, output_path),
         ok_text = _("开始导出"),
         ok_callback = function()
             os.execute("mkdir -p " .. string.format("%q", home_dir))
