@@ -23,6 +23,7 @@ local ACTIONS = {
     download = "chooseCacheRange",
     download_book = "downloadBook",
     export_epub = "exportEpub",
+    refresh_meta = "refreshMeta",
     read = "toggleRead",
     unread = "toggleRead",
     clear_cache = "clearCache",

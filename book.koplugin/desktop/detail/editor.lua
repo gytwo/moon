@@ -8,6 +8,18 @@ local Common = require("desktop.detail.common")
 local bookSupportsEdit = Common.bookSupportsEdit
 local _ = require("gettext")
 
+--- 编辑框初值：本地源读 book_terms 的合并值（一本书可以属于多个分类 / 系列），
+--- 其它源读单值列。
+---@param book table
+---@param kind "author"|"series"|"category"
+---@param fallback string|nil
+---@return string
+local function termText(book, kind, fallback)
+    if book.source_id ~= "local" then return fallback or "" end
+    local TermsDB = require("book.terms_db")
+    return TermsDB.getTermsText(book.source_id, book.stable_id, kind, "、") or fallback or ""
+end
+
 return function(Detail)
 --- 编辑元信息对话框（书名/作者/分类/系列）。
 function Detail:openEditor()
@@ -20,9 +32,9 @@ function Detail:openEditor()
         title = _("编辑元信息"),
         fields = {
             { label = _("书名"), text = book.title or "" },
-            { label = _("作者"), text = Book.author(book) },
-            { label = _("分类"), text = book.category or "" },
-            { label = _("系列"), text = book.series or "" },
+            { label = _("作者"), text = termText(book, "author", Book.author(book)) },
+            { label = _("分类"), text = termText(book, "category", book.category) },
+            { label = _("系列"), text = termText(book, "series", book.series) },
         },
         ok_text = _("保存"),
         callback = function(...) self:saveMeta({ ... }) end,
@@ -75,6 +87,14 @@ function Detail:saveMeta(fields)
         md5 = existing and existing.md5 or nil,
     })
     if saved then
+        -- 用户手改的作者 / 系列 / 分类写进 book_terms 的 user 层：内嵌元数据刷新（embedded）
+        -- 和目录结构派生（folder）都只动自己那层，改动不会被下次同步冲掉。
+        if book.source_id == "local" then
+            local TermsDB = require("book.terms_db")
+            TermsDB.setTermsFromString(book.source_id, sid, "author", authors, "user")
+            TermsDB.setTermsFromString(book.source_id, sid, "series", series, "user")
+            TermsDB.setTermsFromString(book.source_id, sid, "category", category, "user")
+        end
         owner:onEvent("book_meta_changed", {
             identity = { source_id = book.source_id, stable_id = sid },
             cover = false,

@@ -388,6 +388,14 @@ function Detail.actionPlan(book, owner, target)
     if owner and type(owner.bookReviewsAsync) == "function" then
         tools[#tools + 1] = { id = "reviews", icon = "forum", text = _("书评") }
     end
+    -- 纯本地书：单本重读文件内嵌元数据（作者 / 丛书 / 分类关键词 / 简介）。
+    -- WebDAV 书内容在远端，不该在这里开本地文件；用书级 isRemote 判断，
+    -- 配置了 WebDAV 源之后仍按本地绝对路径登记的书照旧给按钮。
+    if owner and owner.type == "book" and book.source_id == "local" and book.stable_id
+        and type(owner.refreshBookMetaAsync) == "function"
+        and not require("source.local.client").isRemote(book.stable_id) then
+        tools[#tools + 1] = { id = "refresh_meta", icon = "refresh", text = _("刷新") }
+    end
     if book.source_id and book.stable_id then
         if tonumber(book.read_state) == 1 then
             tools[#tools + 1] = { id = "unread", icon = "undo", text = _("未读") }
@@ -483,6 +491,25 @@ function Detail:startScrape()
     require("desktop.detail.scrape.ui").start(book, book.title, function()
         if not self.closed then self:reload() end
     end, self)
+end
+
+--- 单本重读文件内嵌元数据（只写 embedded 层，不动用户手改的 user 层）。
+function Detail:refreshMeta()
+    local book = self.book
+    local owner = bookOwnerSource(book, self.source)
+    if not owner or type(owner.refreshBookMetaAsync) ~= "function" then
+        Toast:new{ text = _("当前数据源不支持") }:show()
+        return
+    end
+    Toast:new{ text = _("正在读取内嵌元数据…"), timeout = 1 }:show()
+    owner:refreshBookMetaAsync(book.stable_id, function(ok, err)
+        if not ok then
+            Toast:new{ text = err or _("读取失败") }:show()
+            return
+        end
+        Toast:new{ text = _("元数据已刷新"), timeout = 1.5 }:show()
+        if not self.closed then self:reload() end
+    end)
 end
 
 --- 导出为 EPUB：先把缺的章补进缓存，再用缓存的章节文件打包。
