@@ -890,6 +890,19 @@ function Desktop.ensureFileManager()
     return FileManager.instance
 end
 
+--- 关掉月读桌面、交还给 FM 之前把 FM 的目录还原成书库。
+--- FM 平时停在 ko-empty（启动时为了不列整个书库而改的），关桌面后它就成了用户看到的界面，
+--- 不还原的话用户会落在空文件夹里，得手动退一级才回得到书库。
+function Desktop.releaseFileManager()
+    local FileManager = require("apps/filemanager/filemanager")
+    local fm = FileManager.instance
+    if not fm then return end
+    local lastdir = G_reader_settings:readSetting("lastdir")
+    if type(lastdir) ~= "string" or lastdir == "" then return end
+    if fm.file_chooser and fm.file_chooser.path == lastdir then return end
+    fm:showFiles(lastdir)
+end
+
 --- 在 FileManager / ReaderUI 上找月读实例。
 --- PluginLoader 用**目录名**挂模块（book.koplugin → ui.book）。目录叫错时 ui.book 是 nil，
 --- 写死 `.book` 就会 Desktop.open(nil) 崩——堆栈里那个怪插件名往往就是装错的目录名。

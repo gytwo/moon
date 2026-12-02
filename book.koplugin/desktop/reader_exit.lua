@@ -37,8 +37,8 @@ function ReaderExit.attach(ui)
     end
 end
 
---- 下一 tick 关文档并保证 FM 在栈上；再下一 tick 开桌面。
---- 关书与 Desktop.open（整树 updateView）不能抢同一拍预算；FM 必须同拍就绪，否则空栈会退出。
+--- 下一 tick 关文档、重建 FM 并开桌面：三件事必须在同一拍里做完。
+--- 拆成两拍的话，中间那一拍 FM 会露出来（它列的是 ko-empty），用户会看到空文件夹闪一下。
 ---@param ui table|nil ReaderUI
 ---@param plugin table|nil 月读插件实例；关书后到 FM 上按同名取宿主
 function ReaderExit.closeToDesktop(ui, plugin)
@@ -64,10 +64,8 @@ function ReaderExit.closeToDesktop(ui, plugin)
             Perf.slow("exit total", started_at)
             return
         end
-        UIManager:nextTick(Guard.wrap("desktop after reader exit", function()
-            Desktop.open(host)
-            Perf.slow("exit total", started_at)
-        end))
+        Desktop.open(host)
+        Perf.slow("exit total", started_at)
     end))
 end
 
