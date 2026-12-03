@@ -479,7 +479,10 @@ local function apply(entries, cache, p, hash, result)
         local spot = entries[tonumber(key)].spot
         if not cache.logged[spot] then
             cache.logged[spot] = true
-            logger.info("book.reviews unmatched", why, "page", p, "quote", spot.text)
+            -- 本地有、云端无：不记日志。
+            if why ~= "differs" then
+                logger.info("book.reviews unmatched", why, "page", p, "quote", spot.text)
+            end
         end
     end
     -- 失败也记已扫：否则每次重绘都再开一个必败的子进程。
