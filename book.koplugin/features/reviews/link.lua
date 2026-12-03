@@ -222,8 +222,11 @@ local function search(ui, source, identity)
     }:show()
 end
 
---- 当前文档能关联：排版引擎文档（EPUB、AZW3、TXT、FB2…，不含 PDF / 漫画）。
---- 微信读书的书也放开：自己上传的书在平台上没有段评，要借正版那本；本章自己有段评时不借。
+--- 当前文档能不能关联书源。
+--- 入口不再按文档类型限制：关联本身还承载「上报阅读时间和进度」，PDF 这类
+--- 没有段评的文档一样该能关联。真正决定要不要拉段评的是关联项里的「拉取段评」开关
+--- （拉取侧自己会挡掉不支持段评的文档，见 Linked.target）。
+--- 微信读书的书也放开：自己上传的书在平台上没有段评，要借正版那本。
 ---@param ui table ReaderUI
 ---@return boolean
 function Link.available(ui)
@@ -231,7 +234,7 @@ function Link.available(ui)
     -- 订阅文章（ephemeral 源）不是书，没有可关联的书目。
     if not identity or identity.ephemeral then return false end
     if not require("features.reviews.lender").registered() then return false end
-    return Linked.supported(ui.document)
+    return ui ~= nil and ui.document ~= nil
 end
 
 --- 已绑定章节：列出这本书的章名 → 来源章名的映射，点一条重新选。
@@ -353,7 +356,10 @@ function Link.open(ui)
             }
         end
         -- 拉取段评（默认关）：只想上报阅读数据的书不必去拉段评。
-        items[#items + 1] = linkItem("pull_reviews", _("拉取段评"))
+        -- 只有能按页取文字、找原句的文档（排版引擎）才有这项；PDF / 漫画没有这套接口。
+        if Linked.supported(ui.document) then
+            items[#items + 1] = linkItem("pull_reviews", _("拉取段评"))
+        end
         -- 能给本地书回报阅读数据的来源：目前只有微信读书（时长 + 进度 + 标注都能上传）。
         -- 番茄只有 putProgressAsync，不带时长也不带百分比，更没有标注上传，不给开关。
         -- 这里按来源 id 硬判断：靠方法探测试过 rawget / type()，继承 SourceBase 的通用壳子
@@ -370,7 +376,11 @@ function Link.open(ui)
             end
             -- 时长和进度在来源那边是同一条请求（服务端要同请求才改坐标），一个开关就够。
             items[#items + 1] = reportItem("report_progress", _("上报阅读时间和进度"))
-            items[#items + 1] = reportItem("report_notes", _("上报阅读标注"))
+            -- 标注要把本地划线换算成来源章节里的字符区间，同样得有按页取原文的能力；
+            -- PDF / 漫画给不出，就不显示这项。
+            if Linked.supported(ui.document) then
+                items[#items + 1] = reportItem("report_notes", _("上报阅读标注"))
+            end
         end
         items[#items + 1] = { text = _("解除关联"), callback = function()
             local kept = {}
@@ -388,6 +398,18 @@ function Link.open(ui)
         }:show()
     end
 
+    --- 主菜单里这一行的副标题：这个源实际能干什么。
+    --- 已关联时显示关联的那本书；没关联时列出它支持的功能，别只写「段评来源」。
+    ---@param id string
+    ---@return string
+    local function sourceSubtitle(id)
+        -- 目前只有微信读书能回报阅读数据（时长 / 进度 / 标注都能上传）。
+        if id == "weread" then
+            return _("段评来源、上报阅读时间、进度、标注")
+        end
+        return _("段评来源")
+    end
+
     local items = {}
     for _idx, item in ipairs(Lender.list()) do
         local mine
@@ -396,12 +418,12 @@ function Link.open(ui)
         end
         items[#items + 1] = {
             text = mine and T(_("%1（已关联）"), item.label) or item.label,
-            mandatory = mine and (mine.title or "") or _("段评来源"),
+            mandatory = mine and (mine.title or "") or sourceSubtitle(item.id),
             callback = function() openSource(item.id) end,
         }
     end
     if #items == 0 then
-        toast(_("没有可用的段评来源"))
+        toast(_("没有可用的书源"))
         return
     end
     if #links > 0 then
