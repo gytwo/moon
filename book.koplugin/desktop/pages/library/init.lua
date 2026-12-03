@@ -857,7 +857,11 @@ function Library:build(ctx, state, opts)
     local books = state.books
     local body
     if books and #books > 0 then
-        body = buildGrid(ctx, books, m, opts.on_open, opts.show_status)
+        -- 书城页长按：弹的按钮和点进详情页看到的一致（加入书库 / 开始阅读 / 导出 EPUB）。
+        local lib = opts.on_hold and { extra = { hold = function(book, _cover, _cw, _ch, dimen)
+            opts.on_hold(book, dimen)
+        end } } or nil
+        body = buildGrid(ctx, books, m, opts.on_open, opts.show_status, lib)
     else
         body = emptyBody(w, m.grid_h, not books and _("加载中…") or state.err or opts.empty_text or _("没有书籍"),
             opts.empty_sub, opts.empty_action)
