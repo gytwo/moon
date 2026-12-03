@@ -333,7 +333,7 @@ local function currentTarget(self)
     -- 其它章会话（京东读书）：关联了微信书城版才借
     if identity.chapter_idx then
         local link = Linked.getFor(identity)
-        if not link then return nil end
+        if not link or link.pull_reviews ~= true then return nil end
         local Lender = require("features.reviews.lender")
         local lender = Lender.get(Lender.idOf(link))
         if not (lender and lender:configured() and lender:paragraphReviewsEnabled()) then return nil end

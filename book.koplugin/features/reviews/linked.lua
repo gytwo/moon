@@ -759,7 +759,10 @@ function Linked.target(ui, cache, redraw)
     local targets = {}
     for _idx, link in ipairs(Linked.list(ui)) do
         local source = Lender.get(link.source_id) --[[@as ParagraphReviewSource|nil]]
-        if source and source:configured() and source:paragraphReviewsEnabled() then
+        -- 两道开关：来源全局的「显示段评」，和这本书自己的「拉取段评」（默认关）。
+        -- 后者让只想上报阅读数据的书不必去拉段评。
+        if source and source:configured() and source:paragraphReviewsEnabled()
+                and link.pull_reviews == true then
             targets[#targets + 1] = linkTarget(ui, link, source, cache, redraw)
         end
     end

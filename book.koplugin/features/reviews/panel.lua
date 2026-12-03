@@ -90,7 +90,7 @@ function Panel.actions()
         },
         {
             id = "reviews_link",
-            title = _("关联段评"),
+            title = _("关联书源"),
             icon = "forum",
             scope = "reader",
             ---@param ctx BookQuickPanelContext|nil

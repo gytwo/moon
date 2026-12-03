@@ -29,7 +29,7 @@ local DISPATCHER_ACTIONS = {
     { id = "reviews_show",     title = _("月读：显示段评"),     reader = true },
     -- v0.7.3 有「关联书源 / 拉取微信评论 / 拉取番茄段评」三个独立开关，
     -- v0.8.3 并成一个 reviews_link，这里跟着收成一个。
-    { id = "reviews_link",     title = _("月读：关联段评"),     reader = true },
+    { id = "reviews_link",     title = _("月读：关联书源"),     reader = true },
     { id = "ai_report",        title = _("月读：读书报告"),     reader = true },
     { id = "ai_ask",           title = _("月读：问书"),         reader = true },
 }

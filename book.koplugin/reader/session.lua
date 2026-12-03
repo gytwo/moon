@@ -279,8 +279,7 @@ function Session.onReaderReady(plugin)
         return
     end
     span:lap("identity")
-    -- 本地书关联了段评来源：把书目挂到身份上，关书时借那个源上报阅读数据。
-    -- 不写死源 id：能上报就看源有没有对应接口。
+    -- 本地书关联了微信读书书目：把书目挂到身份上，关书时借它上报时长 / 进度 / 标注。
     if identity.source_id == "local" then
         local Linked = require("features.reviews.linked")
         local Registry = require("source.registry")
@@ -305,10 +304,12 @@ function Session.onReaderReady(plugin)
         if owner and link.book_id then
             identity.report_source = owner
             identity.report_book_id = link.book_id
+            -- 只有微信读书能给本地书回报阅读数据（时长 / 进度 / 标注都能上传）。
+            local wechat = owner.id == "weread"
             identity.report = {
                 -- 时长跟着进度走同一条请求，不再单独开关。
-                progress = link.report_progress == true and type(owner.syncProgressAsync) == "function",
-                notes = link.report_notes == true and type(owner.syncNotesAsync) == "function",
+                progress = wechat and link.report_progress == true,
+                notes = wechat and link.report_notes == true,
             }
         end
     end
