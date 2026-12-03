@@ -1192,6 +1192,10 @@ end
 function Library:bookTools(compact, level)
     level = level or 0
     local sort_btn, status_btn, series_btn, tag_btn
+    -- 系列 / 标签有筛选生效时按钮换成 primary 实底，和选择模式开关一致。
+    local f = self.filter
+    local series_on = f.series ~= nil or f.unseries ~= nil
+    local tag_on = f.category ~= nil or f.uncategorized ~= nil
     if compact then
         sort_btn = Button:new{
             icon = "sort", variant = "ghost", size = "small",
@@ -1202,11 +1206,11 @@ function Library:bookTools(compact, level)
             callback = function() self:showStatus(status_btn.dimen) end,
         }
         series_btn = Button:new{
-            icon = "collections_bookmark", variant = "ghost", size = "small",
+            icon = "collections_bookmark", variant = series_on and "primary" or "ghost", size = "small",
             callback = function() self:showSeries(series_btn.dimen) end,
         }
         tag_btn = Button:new{
-            icon = "tag", variant = "ghost", size = "small",
+            icon = "tag", variant = tag_on and "primary" or "ghost", size = "small",
             callback = function() self:showTag(tag_btn.dimen) end,
         }
     else
@@ -1221,20 +1225,25 @@ function Library:bookTools(compact, level)
         -- 多选：按钮文字固定显示名目，具体选了哪些看下拉里的勾选。
         series_btn = Button:new{
             text = _("系列"), icon = "arrow_drop_down", trailing = true, size = "small",
+            variant = series_on and "primary" or "ghost",
             callback = function() self:showSeries(series_btn.dimen) end,
         }
         tag_btn = Button:new{
             text = _("标签"), icon = "arrow_drop_down", trailing = true, size = "small",
+            variant = tag_on and "primary" or "ghost",
             callback = function() self:showTag(tag_btn.dimen) end,
         }
     end
     -- 右侧：排序 → 状态 → 系列 → 标签 → 搜索 → 刷新，有筛选时重置收尾（对齐 v0.7.3）。
     -- 空间不够时按 level 依次舍掉：>=4 先没状态筛选，>=3 再没刷新。
+    -- 分组页签里，跟当前分组同维度的那个筛选没有意义（系列页签再按系列筛、分类页签
+    -- 再按分类筛都只是在当前组里过滤自己），去掉它给别的按钮腾地方。
+    local column = self:currentGroup().column
     local tools = {}
     tools[#tools + 1] = sort_btn
     if level < 4 then tools[#tools + 1] = status_btn end
-    tools[#tools + 1] = series_btn
-    tools[#tools + 1] = tag_btn
+    if column ~= "series" then tools[#tools + 1] = series_btn end
+    if column ~= "category" then tools[#tools + 1] = tag_btn end
     tools[#tools + 1] = Button:new{ icon = "search", variant = "ghost", size = "small",
         callback = function() self:showSearch() end }
     if level < 3 then tools[#tools + 1] = refreshButton(self) end
@@ -1339,20 +1348,28 @@ function Library:buildPage(ctx)
         local g = self:currentGroup()
         local groups = self.groups
         local left = { Text.line("caption", T(_("共%1"), groups and #groups.rows or 0), muted) }
-        local right = {}
-        -- 分组列表同样给选择模式入口：选中的是「这一组下的所有本地书」。
-        local gsrc = self.desktop.source
-        if gsrc and gsrc.id == "local" then
-            right[#right + 1] = selectButton(self)
+        -- 右侧给了函数而不是固定表：toolbar 才会按 level / compact 逐级收缩。
+        -- 固定表会让 compact、level 全被忽略，一放不下就直接溢出屏幕。
+        -- 档位跟书籍页签一致：0 全套、1 没视图、3 没刷新；5 再舍掉选择开关，留搜索。
+        local right = function(_compact, level)
+            level = level or 0
+            local list = {}
+            local gsrc = self.desktop.source
+            if level < 5 and gsrc and gsrc.id == "local" then
+                list[#list + 1] = selectButton(self)
+            end
+            if level < 1 then
+                list[#list + 1] = Button:new{
+                    icon = self.group_view == "rows" and "folder" or "view_list",
+                    variant = "ghost", size = "small",
+                    callback = function() self:toggleGroupView() end,
+                }
+            end
+            list[#list + 1] = Button:new{ icon = "search", variant = "ghost", size = "small",
+                callback = function() self:showSearch() end }
+            if level < 3 then list[#list + 1] = refreshButton(self) end
+            return list
         end
-        right[#right + 1] = Button:new{
-            icon = self.group_view == "rows" and "folder" or "view_list",
-            variant = "ghost", size = "small",
-            callback = function() self:toggleGroupView() end,
-        }
-        right[#right + 1] = Button:new{ icon = "search", variant = "ghost", size = "small",
-            callback = function() self:showSearch() end }
-        right[#right + 1] = refreshButton(self)
         local body
         if groups and #groups.rows > 0 then
             local page_items = {}
@@ -1420,12 +1437,18 @@ function Library:buildPage(ctx)
             callback = function() self:onBack() end,
         }
         -- 组名宽度按剩余空间自适应（avail 由 toolbar 传入，已扣掉右侧工具）。
-        -- 分组里的书同样要能批量选，所以 viewTools 也放进来。
+        -- 分组里的书同样要能批量选，所以 viewTools 也放进来；它们占的宽度要先扣掉，
+        -- 否则组名按满宽排版，加上按钮就顶出屏幕。
         left = function(level, avail)
-            local room = (avail or 0) - back:getSize().w - Theme.px(t.space.sm)
+            local tools = self:viewTools(level)
+            local tools_w, tools_n = 0, #tools
+            for _i, btn in ipairs(tools) do tools_w = tools_w + btn:getSize().w end
+            local gap = Theme.px(t.space.sm)
+            local room = (avail or 0) - back:getSize().w - gap
+                - tools_w - gap * tools_n
             local list = { back, Text.line("body", name, { bold = true, color = t.color.accent,
                 width = math.max(Theme.px(t.space.md), room) }) }
-            for _idx, btn in ipairs(self:viewTools(level)) do list[#list + 1] = btn end
+            for _i, btn in ipairs(tools) do list[#list + 1] = btn end
             return list
         end
     else
