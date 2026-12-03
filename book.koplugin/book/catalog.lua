@@ -582,9 +582,21 @@ function Catalog.listBooks(source_id, opts)
         where = where .. (use_terms and (" AND " .. TermsDB.notExistsClause("author", "b"))
             or " AND (b.authors IS NULL OR b.authors='')")
     elseif opts.author and opts.author ~= "" then
+        -- 和分类 / 系列一致：数组是多选，单串是分组页签点进来的一种情况。
+        -- 一本书可以有多个作者，book_terms 里按 author 一词一行存，所以多选走 existsAnyClause。
+        -- 注意上头的 ~= ""：调用方没有作者过滤时会传空串，Lua 里空串是 truthy。
         if use_terms then
-            where = where .. " AND " .. TermsDB.existsClause("author", opts.author, "b", args)
-        else
+            local clause = type(opts.author) == "table"
+                and TermsDB.existsAnyClause("author", opts.author, "b", args)
+                or TermsDB.existsClause("author", opts.author, "b", args)
+            if clause then where = where .. " AND " .. clause end
+        elseif type(opts.author) == "table" then
+            local slots = {}
+            for _idx, v in ipairs(opts.author) do slots[#slots + 1] = "?"; args[#args + 1] = v end
+            if #slots > 0 then
+                where = where .. " AND b.authors IN (" .. table.concat(slots, ",") .. ")"
+            end
+        elseif opts.author ~= "" then
             where = where .. " AND b.authors=?"
             args[#args + 1] = opts.author
         end

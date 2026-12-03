@@ -358,7 +358,8 @@ function Library:openGroup(value)
     if value == "" then
         self.filter[g.flag] = true
     else
-        -- 分类 / 系列是多选字段（数组），点进分组相当于只勾中这一项。
+        -- 作者 / 分类 / 系列都是多值字段（一本书可以有多个作者、多个分类或系列），
+        -- 点进分组相当于只勾中这一项。
         self.filter[g.key] = { value }
     end
     self:refetch()
