@@ -413,17 +413,17 @@ function Sync.refresh(desktop, force)
         syncBooks(desktop, target, {
             force = force,
             queued = true,
-            follow = #list == 1,
+            -- 一律不前台跟随：刷新是后台活，弹进度窗只会让用户多点一次「后台运行」。
+            -- 进度看顶栏任务，出结果用 toast 告知。
+            follow = false,
             title = target.name .. " · " .. label,
         })
     end
-    if #list > 1 then
-        local toast = force and _("正在全量同步 %1 个数据源，可在顶栏查看进度")
-            or _("正在增量同步 %1 个数据源，可在顶栏查看进度")
-        require("ui.themes.widgets.toast"):new{
-            text = T(toast, #list), timeout = 2,
-        }:show()
-    end
+    local done_toast = force and _("正在全量同步 %1 个数据源，可在顶栏查看进度")
+        or _("正在同步 %1 个数据源，可在顶栏查看进度")
+    require("ui.themes.widgets.toast"):new{
+        text = T(done_toast, #list), timeout = 2,
+    }:show()
 end
 
 --- 桌面关闭：取消还在等的半联网重试。
