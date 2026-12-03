@@ -100,6 +100,47 @@ local function showReader(plugin, path, generation, done, title)
     end))
 end
 
+--- 章会话（微信 / 番茄）打开前先把云端进度拿到手，直接开读到的那一章。
+--- 不这么做的话，源在没有本地进度时一律从第一章开，进去以后才拉云端进度、
+--- 发现和当前页不一致又弹「用本地还是云端」——用户点这本书就是要接着读，不该再问。
+--- 本地已有进度、或调用方指定了章节时不动，走原来的流程。
+---@param source table
+---@param identity BookIdentity
+---@param opts table|nil
+---@param startOpen fun(open_opts: table|nil)
+---@return { cancel: fun() }|nil job 需要先等进度时返回句柄，nil 表示可以立刻打开
+local function resolveChapterAsync(source, identity, opts, startOpen)
+    if opts and opts.chapter_idx then return nil end
+    if type(source.getProgressAsync) ~= "function" then return nil end
+    local pending = require("book.progress_db").get(identity.source_id, identity.stable_id)
+    if pending and (tonumber(pending.chapter_idx) or (tonumber(pending.fraction) or 0) > 0) then
+        return nil
+    end
+    if not require("ui/network/manager"):isConnected() then return nil end
+
+    local cancelled, job = false, nil
+    local handle = { cancel = function()
+        cancelled = true
+        if job and job.cancel then job.cancel() end
+    end }
+    job = source:getProgressAsync(identity, function(pos)
+        if cancelled then return end
+        job = nil
+        local idx = pos and tonumber(pos.chapter_idx)
+        if idx and idx >= 1 then
+            -- 云端进度先落库：开进去以后 onReaderReady 再拉一次时两边一致，不会再弹冲突。
+            local ok, err = pcall(function()
+                require("book.progress_db").upsertRemote(identity.source_id, identity.stable_id, pos)
+            end)
+            if not ok then logger.warn("desktop.open store remote progress failed", err) end
+            startOpen({ chapter_idx = idx })
+            return
+        end
+        startOpen(opts)
+    end)
+    return handle
+end
+
 --- 打开书籍：Book 身份决定属主源，源负责返回已登记的物理文档。
 ---@param plugin table
 ---@param book Book
@@ -140,35 +181,48 @@ function Open.book(plugin, book, on_done, opts)
     }
     local started_at = Perf.now()
     local source_settled = false
-    local source_job = source:openBookAsync(identity, opts, function(path, open_err, meta)
-        source_settled = true
+    --- 真正交给源打开。可能先等云端进度回来，见 resolveChapterAsync。
+    ---@param open_opts table|nil
+    local function startOpen(open_opts)
         if generation ~= Open.generation then return end
-        Open.pending_job = nil
-        logger.dbg("book.perf open.source", Perf.elapsedMs(started_at), "ms", book.source_id, path ~= nil)
-        if meta and meta.handled then
-            done(true)
-            return
-        end
-        if meta and meta.cancelled then
-            done(false)
-            return
-        end
-        if not path then
-            Toast:new{ text = open_err or _("无法打开书籍") }:show()
-            done(false)
-            return
-        end
-        -- 原书上次读的是衍生版（排版 / 双语）且文件还在：改开那个版本。
-        local open_path = require("reader.session.derived_note").last(path) or path
-        showReader(plugin, open_path, generation, done, book.title)
-    end)
-    if not source_settled then
-        if generation == Open.generation then
-            Open.pending_job = source_job
-        elseif source_job and source_job.cancel then
-            source_job:cancel()
+        local source_job = source:openBookAsync(identity, open_opts, function(path, open_err, meta)
+            source_settled = true
+            if generation ~= Open.generation then return end
+            Open.pending_job = nil
+            logger.dbg("book.perf open.source", Perf.elapsedMs(started_at), "ms", book.source_id, path ~= nil)
+            if meta and meta.handled then
+                done(true)
+                return
+            end
+            if meta and meta.cancelled then
+                done(false)
+                return
+            end
+            if not path then
+                Toast:new{ text = open_err or _("无法打开书籍") }:show()
+                done(false)
+                return
+            end
+            -- 原书上次读的是衍生版（排版 / 双语）且文件还在：改开那个版本。
+            local open_path = require("reader.session.derived_note").last(path) or path
+            showReader(plugin, open_path, generation, done, book.title)
+        end)
+        if not source_settled then
+            if generation == Open.generation then
+                Open.pending_job = source_job
+            elseif source_job and source_job.cancel then
+                source_job:cancel()
+            end
         end
     end
+
+    local pending = resolveChapterAsync(source, identity, opts, startOpen)
+    if pending then
+        -- 先把句柄挂上，用户切走时能取消这次「拉进度 + 打开」。
+        Open.pending_job = pending
+        return
+    end
+    startOpen(opts)
 end
 
 return Open
