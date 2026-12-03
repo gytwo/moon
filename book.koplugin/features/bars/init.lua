@@ -565,24 +565,45 @@ function Bars:startClock()
     UIManager:scheduleIn(61 - tonumber(os.date("%S")), tick)
 end
 
---- 当前阅读会话给栏组件用的上下文；章节标题、序号、目录长度同一时刻现算，不混用翻页快照。
+--- 当前阅读会话给栏组件用的上下文。
+--- 页码：章节模式用 Session.bookPages（章节内 / 估算全书页码，和目录一致）；
+--- 整书模式用原生 footer 的 pageno / pages，和原生状态栏同一套编号。
+---@param ui table ReaderUI
 ---@return table|nil
-function liveContext()
+function liveContext(ui)
     local Session = require("reader.session")
     local cur = Session.current()
-    if not cur then
-        return nil
-    end
+    if not cur then return nil end
     local book = cur.identity.book
     local toc = Session.toc()
     local chapter_page, chapter_pages = Session.chapterPages(cur)
-    local page, total_pages = Session.bookPages(cur)
+
+    local page, total_pages
+    local is_chapter = cur.identity and cur.identity.chapter_idx ~= nil
+    if is_chapter then
+        page, total_pages = Session.bookPages(cur)
+    else
+        local footer = ui and ui.view and ui.view.footer
+        if footer and footer.pageno then
+            page = footer.pageno
+            total_pages = footer.pages
+        elseif ui and ui.document then
+            local doc = ui.document
+            if type(doc.getCurrentPage) == "function" then
+                page = doc:getCurrentPage()
+            end
+            if type(doc.getPageCount) == "function" then
+                total_pages = doc:getPageCount()
+            end
+        end
+    end
+
     return {
         chapter = Session.chapterTitle(cur) or "",
         title = book and book.title or "",
         clock = Bars.timeText(),
         percent = cur.percent,
-        percent_decimals = require("features.bars.layout").percentDecimals(),
+        percent_decimals = Layout.percentDecimals(),
         chapter_idx = Session.chapterIndex(cur) or cur.identity.chapter_idx,
         chapter_count = toc and #toc or nil,
         page = page,
@@ -652,7 +673,7 @@ local function paint(self, bb, x, y)
     if not drawn(ui, "top") then
         return
     end
-    local ctx = liveContext()
+    local ctx = liveContext(ui)
     if not ctx then
         return
     end
