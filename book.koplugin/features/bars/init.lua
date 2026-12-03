@@ -249,12 +249,16 @@ function Bars.syncTopMargin(ui)
 end
 
 --- 双栏底栏或更粗的进度条需要比系统状态栏默认更高的容器；只改运行时 footer.height，不写 KOReader 的 container_height。
+--- 文档不适用（PDF / 漫画）时按系统默认高度算：这时月读根本不画栏，
+--- 还按月读底栏的高度撑开只会让内容底下空出一块。
 ---@param footer table ReaderFooter
 ---@return number
 local function bottomNeed(footer)
     local footer_settings = footer.settings
     local base = Screen:scaleBySize((footer_settings and footer_settings.container_height) or 14)
-    if Bars.bottomBarPreference() and Layout.replace("bottom") then
+    local ui = footer.ui
+    if Bars.bottomBarPreference() and Layout.replace("bottom")
+            and (not ui or Bars.bottomVisible(ui)) then
         return math.max(base, Layout.bottomPaintHeight(footer_settings))
     end
     return base
@@ -310,9 +314,14 @@ function Bars.topVisible(ui)
 end
 
 --- 底栏 overlay 是否应绘制（系统 ReaderFooter 开）。
+--- 开头那两句和页眉一模一样：月读的栏是给流式排版文档做的，PDF / 漫画既没有
+--- 滚动视图也没有这套分页信息，画上去只会盖住内容。
 ---@param ui table ReaderUI
 ---@return boolean
 function Bars.bottomVisible(ui)
+    if not ui.document or not ui.rolling then
+        return false
+    end
     return ui.view.footer_visible
 end
 
@@ -777,14 +786,22 @@ local ReaderFooter = require("apps/reader/modules/readerfooter")
 if not ReaderFooter._book_bars_class_patched then
     ReaderFooter._book_bars_class_patched = true
 
-    local function shouldReplace()
-        return Bars.bottomBarPreference() and Layout.replace("bottom")
+    --- 现在该由月读画底栏吗。文档适不适合和页眉同一套判断（Bars.bottomVisible
+    --- 内部走 ui.rolling，PDF / 漫画没有滚动视图）：不适合就完全交回原生，
+    --- 不能先把 bar 塞进 footer_content，那样关书前再改主意也晚了。
+    ---@param footer table ReaderFooter
+    ---@return boolean
+    local function shouldReplace(footer)
+        if not (Bars.bottomBarPreference() and Layout.replace("bottom")) then return false end
+        local ui = footer and footer.ui
+        if not ui then return true end
+        return Bars.bottomVisible(ui)
     end
 
     local orig_updateFooterContainer = ReaderFooter.updateFooterContainer
     function ReaderFooter:updateFooterContainer()
         -- 不替代系统底栏：完全走原生，patch 不干预。
-        if not shouldReplace() then
+        if not shouldReplace(self) then
             return orig_updateFooterContainer(self)
         end
 
@@ -804,7 +821,7 @@ if not ReaderFooter._book_bars_class_patched then
     local orig_resetLayout = ReaderFooter.resetLayout
     function ReaderFooter:resetLayout(force_reset)
         -- 不替代系统底栏：完全走原生。
-        if not shouldReplace() then
+        if not shouldReplace(self) then
             return orig_resetLayout(self, force_reset)
         end
 
