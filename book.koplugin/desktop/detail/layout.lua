@@ -24,6 +24,10 @@ local ACTIONS = {
     download_book = "downloadBook",
     export_epub = "exportEpub",
     refresh_meta = "refreshMeta",
+    quickui_meta = "quickuiEditMeta",
+    cl_upload_meta = "cloudLibraryUploadMeta",
+    cl_download_meta = "cloudLibraryDownloadMeta",
+    cl_upload_book = "cloudLibraryUploadBook",
     read = "toggleRead",
     unread = "toggleRead",
     clear_cache = "clearCache",
@@ -42,7 +46,16 @@ local function showTools(self, tools, anchor)
     local items = {}
     for i, def in ipairs(tools) do
         local method = ACTIONS[def.id]
-        items[i] = { icon = def.icon, text = def.text, callback = function() self[method](self) end }
+        items[i] = { icon = def.icon, text = def.text, callback = function()
+            -- 外部插件（QuickUI / CloudLibrary）的动作可能随版本消失，方法不存在时
+            -- 别让 self[method] 抛 nil 调用把整个菜单连带打崩。
+            local fn = method and self[method]
+            if type(fn) ~= "function" then
+                require("ui.themes.widgets.toast"):new{ text = _("该操作不可用"), timeout = 2 }:show()
+                return
+            end
+            return fn(self)
+        end }
     end
     List:new{ centered = true, inner_width = Theme.px(MENU_W), anchor = anchor, items = items }:show()
 end
