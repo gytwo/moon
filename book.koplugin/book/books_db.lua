@@ -1024,13 +1024,16 @@ end
 ---@param source_id string|string[]
 ---@return table[]
 function BookDB.countsBy(column, source_id)
+    -- column 同时要拼进 SQL，所以得是 books 表上真实存在的列名（authors 不是 author）。
+    -- TermsDB 那边两个名字都认，这里只有 authors 有效；返回行的键跟着一起用 authors。
+    local col = (column == "author") and "authors" or column
     local where, args = DB.sourceClause("source_id", source_id)
-    local bucket = "CASE WHEN " .. column .. " IS NULL OR " .. column .. "='' THEN '' ELSE " .. column .. " END"
+    local bucket = "CASE WHEN " .. col .. " IS NULL OR " .. col .. "='' THEN '' ELSE " .. col .. " END"
     local result, nrows = DB.query(
         "SELECT " .. bucket .. ", COUNT(*) FROM books WHERE " .. where .. " AND deleted=0 AND hidden=0"
             .. " GROUP BY " .. bucket
-            .. " ORDER BY CASE WHEN " .. column .. " IS NULL OR " .. column .. "='' THEN 1 ELSE 0 END, "
-            .. column .. ";",
+            .. " ORDER BY CASE WHEN " .. col .. " IS NULL OR " .. col .. "='' THEN 1 ELSE 0 END, "
+            .. col .. ";",
         unpack(args)
     )
     local rows = {}

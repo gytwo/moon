@@ -902,6 +902,9 @@ function Catalog.filtersAsync(source_id, cb)
             -- 多个桶），其它源仍是单值列。
             series_counts = Catalog.groupCounts(scope, "series"),
             tag_counts = Catalog.groupCounts(scope, "category"),
+            -- 用 author 而不是 authors：countsBy 把列名直接当每行的字段名，
+            -- 下拉那边按 row.author 取值（COLUMN_KIND 两个名字都认）。
+            author_counts = Catalog.groupCounts(scope, "author"),
         }
         -- 仅多源混合时给出源分组；顺序跟已启用列表，册数来自聚合。
         if type(scope) == "table" then

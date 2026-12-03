@@ -44,6 +44,9 @@ return {
         -- 封面 / 列表行的「更多」：detail 进详情、menu 弹详情页右上角菜单、native 弹 KOReader 菜单、none 不显示。
         library_more = "detail",
         library_random = true,
+        -- 书库工具栏上的筛选按钮：series / tag / author，开了才出现在工具栏里。
+        -- 分组页签会额外过滤掉同维度的那个（系列页签不给系列筛选）。
+        library_filters = {},
         -- 书库显示哪些分组页签（书籍恒显示）；文件夹只对本地源生效。
         library_tabs = { "books", "author", "series", "category", "folder" },
         -- 作者 / 系列 / 分类文件夹是否用合集封面铺满整面。关了只留文件夹、组名和册数。

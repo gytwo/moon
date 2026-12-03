@@ -550,6 +550,21 @@ function Library:showTag(anchor)
     end)
 end
 
+--- 作者下拉。
+---@param anchor table
+function Library:showAuthor(anchor)
+    self:loadFilters(function(data, err)
+        if not data then
+            require("ui.themes.widgets.toast"):new{ text = err, timeout = 2 }:show()
+            return
+        end
+        Filter.openAuthor(anchor, data, self.filter, function(filter)
+            self.filter = filter
+            self:refetch()
+        end)
+    end)
+end
+
 --- 拉当前页签的分组计数；分组变少（删书、改元数据后返回）时页码夹回末页，不停在空页。
 function Library:fetchGroups()
     local g = self:currentGroup()
@@ -1192,11 +1207,14 @@ end
 ---@return table[]
 function Library:bookTools(compact, level)
     level = level or 0
-    local sort_btn, status_btn, series_btn, tag_btn
-    -- 系列 / 标签有筛选生效时按钮换成 primary 实底，和选择模式开关一致。
+    -- 系列 / 标签 / 作者这三个筛选按钮由设置 ui.library_filters 决定开不开（默认全关），
+    -- 开着的才进工具栏。当前分组页签同维度的那个自动隐藏：系列页签再按系列筛只是在
+    -- 当前组里过滤自己。
     local f = self.filter
-    local series_on = f.series ~= nil or f.unseries ~= nil
-    local tag_on = f.category ~= nil or f.uncategorized ~= nil
+    local column = self:currentGroup().column
+    local enabled = {}
+    for _idx, id in ipairs(MoonSettings.get("ui").library_filters or {}) do enabled[id] = true end
+    local sort_btn, status_btn
     if compact then
         sort_btn = Button:new{
             icon = "sort", variant = "ghost", size = "small",
@@ -1205,14 +1223,6 @@ function Library:bookTools(compact, level)
         status_btn = Button:new{
             icon = "filter_list", variant = "ghost", size = "small",
             callback = function() self:showStatus(status_btn.dimen) end,
-        }
-        series_btn = Button:new{
-            icon = "collections_bookmark", variant = series_on and "primary" or "ghost", size = "small",
-            callback = function() self:showSeries(series_btn.dimen) end,
-        }
-        tag_btn = Button:new{
-            icon = "tag", variant = tag_on and "primary" or "ghost", size = "small",
-            callback = function() self:showTag(tag_btn.dimen) end,
         }
     else
         sort_btn = Button:new{
@@ -1223,28 +1233,45 @@ function Library:bookTools(compact, level)
             text = Filter.status(self.filter).text, icon = "arrow_drop_down", trailing = true, size = "small",
             callback = function() self:showStatus(status_btn.dimen) end,
         }
-        -- 多选：按钮文字固定显示名目，具体选了哪些看下拉里的勾选。
-        series_btn = Button:new{
-            text = _("系列"), icon = "arrow_drop_down", trailing = true, size = "small",
-            variant = series_on and "primary" or "ghost",
-            callback = function() self:showSeries(series_btn.dimen) end,
-        }
-        tag_btn = Button:new{
-            text = _("标签"), icon = "arrow_drop_down", trailing = true, size = "small",
-            variant = tag_on and "primary" or "ghost",
-            callback = function() self:showTag(tag_btn.dimen) end,
-        }
     end
-    -- 右侧：排序 → 状态 → 系列 → 标签 → 搜索 → 刷新，有筛选时重置收尾（对齐 v0.7.3）。
+    -- 三个可配置的筛选：id 对应 ui.library_filters 里的项，column 是它对应的分组页签。
+    -- 顺序跟分组页签一致：作者、系列、标签。
+    local filter_specs = {
+        { id = "author", column = "authors", icon = "person", text = _("作者"),
+            on = f.author ~= nil or f.unauthor ~= nil,
+            open = function(btn) self:showAuthor(btn.dimen) end },
+        { id = "series", column = "series", icon = "collections_bookmark", text = _("系列"),
+            on = f.series ~= nil or f.unseries ~= nil,
+            open = function(btn) self:showSeries(btn.dimen) end },
+        { id = "category", column = "category", icon = "tag", text = _("标签"),
+            on = f.category ~= nil or f.uncategorized ~= nil,
+            open = function(btn) self:showTag(btn.dimen) end },
+    }
+    local filter_btns = {}
+    for _idx, spec in ipairs(filter_specs) do
+        if enabled[spec.id] and column ~= spec.column then
+            local btn
+            if compact then
+                btn = Button:new{
+                    icon = spec.icon, variant = spec.on and "primary" or "ghost", size = "small",
+                    callback = function() spec.open(btn) end,
+                }
+            else
+                btn = Button:new{
+                    text = spec.text, icon = "arrow_drop_down", trailing = true, size = "small",
+                    variant = spec.on and "primary" or "ghost",
+                    callback = function() spec.open(btn) end,
+                }
+            end
+            filter_btns[#filter_btns + 1] = btn
+        end
+    end
+    -- 右侧：排序 → 状态 → 各筛选 → 搜索 → 刷新，有筛选时重置收尾（对齐 v0.7.3）。
     -- 空间不够时按 level 依次舍掉：>=4 先没状态筛选，>=3 再没刷新。
-    -- 分组页签里，跟当前分组同维度的那个筛选没有意义（系列页签再按系列筛、分类页签
-    -- 再按分类筛都只是在当前组里过滤自己），去掉它给别的按钮腾地方。
-    local column = self:currentGroup().column
     local tools = {}
     tools[#tools + 1] = sort_btn
     if level < 4 then tools[#tools + 1] = status_btn end
-    if column ~= "series" then tools[#tools + 1] = series_btn end
-    if column ~= "category" then tools[#tools + 1] = tag_btn end
+    for _idx, btn in ipairs(filter_btns) do tools[#tools + 1] = btn end
     tools[#tools + 1] = Button:new{ icon = "search", variant = "ghost", size = "small",
         callback = function() self:showSearch() end }
     if level < 3 then tools[#tools + 1] = refreshButton(self) end
