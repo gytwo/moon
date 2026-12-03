@@ -260,22 +260,53 @@ function Link.open(ui)
             searchWith(id)
             return
         end
+        local items = {
+            { text = _("重新绑定"), callback = function() searchWith(id) end },
+            { text = _("已绑定章节"), callback = function() Link.listChapterMap(ui, mine, nil) end },
+        }
+        -- 来源能按书目回报阅读数据（有对应上行接口）时，给上报开关。
+        local owner = id and require("source.registry").resolve(id)
+        if owner and (type(owner.syncProgressAsync) == "function"
+                or type(owner.syncNotesAsync) == "function") then
+            local function reportItem(field, text)
+                return {
+                    text = text,
+                    checked = mine[field] == true,
+                    -- 单选列表的 callback 不带参数，自己翻状态；关窗后重开一次刷新勾选。
+                    callback = function()
+                        local on = not mine[field]
+                        mine[field] = on
+                        writeLinks(ui, identity, withLink(ui, identity, mine))
+                        -- 第一次开启：把这本书之前攒的时长全部作废，只报之后新读的。
+                        -- 否则会把本地旧帐一次性灌到云端书上。
+                        if on and field == "report_progress" and identity and identity.stable_id then
+                            require("book.stats").discardPending(identity.source_id, identity.stable_id)
+                        end
+                        UIManager:nextTick(function() openSource(id) end)
+                    end,
+                }
+            end
+            if type(owner.syncProgressAsync) == "function" then
+                -- 时长和进度在来源那边是同一条请求（服务端要同请求才改坐标），一个开关就够。
+                items[#items + 1] = reportItem("report_progress", _("上报阅读时间和进度"))
+            end
+            if type(owner.syncNotesAsync) == "function" then
+                items[#items + 1] = reportItem("report_notes", _("上报阅读标注"))
+            end
+        end
+        items[#items + 1] = { text = _("解除关联"), callback = function()
+            local kept = {}
+            for _idx, link in ipairs(readLinks(ui, identity)) do
+                if link.source_id ~= id then kept[#kept + 1] = link end
+            end
+            writeLinks(ui, identity, kept)
+            repaint(ui)
+            toast(T(_("已解除%1关联"), label))
+        end }
         require("ui.themes.widgets.list"):new{
             centered = true,
             title = T(_("已关联：%1（%2）"), mine.title or "", label),
-            items = {
-                { text = _("重新绑定"), callback = function() searchWith(id) end },
-                { text = _("已绑定章节"), callback = function() Link.listChapterMap(ui, mine, nil) end },
-                { text = _("解除关联"), callback = function()
-                    local kept = {}
-                    for _idx, link in ipairs(readLinks(ui, identity)) do
-                        if link.source_id ~= id then kept[#kept + 1] = link end
-                    end
-                    writeLinks(ui, identity, kept)
-                    repaint(ui)
-                    toast(T(_("已解除%1关联"), label))
-                end },
-            },
+            items = items,
         }:show()
     end
 

@@ -252,4 +252,47 @@ function Stats.syncAsync(source, opts, cb)
         end }
 end
 
+--- 把本地书的待同步时长行临时挂到关联书目名下，好让来源的进度请求把它们一起带走。
+--- 来源的 putProgressAsync 内部按 identity.stable_id 查 pendingHours，本地书的行
+--- 记的是本地书 id，直接调它永远查不到，readingTime 就是 0，服务端不肯改坐标。
+--- 调用方必须在请求结束后调 restore()，把没推掉的行改回来。
+---@param local_source_id string
+---@param local_stable_id string
+---@param remote_source_id string
+---@param remote_stable_id string
+---@return fun()|nil restore 请求结束后调用，把仍在 pending 的行改回本地书
+function Stats.rehomeHours(local_source_id, local_stable_id, remote_source_id, remote_stable_id)
+    if local_stable_id == remote_stable_id and local_source_id == remote_source_id then return nil end
+    local moved = {}
+    for _idx, row in ipairs(StatsDB.unsyncedBySource(local_source_id, PUSH_BATCH)) do
+        if row.stable_id == local_stable_id and (tonumber(row.duration) or 0) > 0 then
+            moved[#moved + 1] = row.id
+        end
+    end
+    if #moved == 0 then return nil end
+    if not StatsDB.rehome(moved, remote_source_id, remote_stable_id) then
+        return nil
+    end
+    return function()
+        -- 已 markSynced 的行（sync_status=1）不动，只把没推掉的改回来。
+        StatsDB.rehome(moved, local_source_id, local_stable_id, true)
+    end
+end
+
+--- 把一本书还没上报的时长全部作废（标记成已同步，不再上传）。
+--- 打开「上报阅读时间和进度」时调用：只报开关打开之后新读的，
+--- 不然本地攒了多久的旧帐会一次性灌到关联的云端书上。
+---@param source_id string
+---@param stable_id string
+---@return integer discarded
+function Stats.discardPending(source_id, stable_id)
+    local ids = {}
+    for _idx, row in ipairs(StatsDB.unsyncedBySource(source_id, PUSH_BATCH)) do
+        if row.stable_id == stable_id then ids[#ids + 1] = row.id end
+    end
+    if #ids == 0 then return 0 end
+    if not StatsDB.markSynced(ids) then return 0 end
+    return #ids
+end
+
 return Stats

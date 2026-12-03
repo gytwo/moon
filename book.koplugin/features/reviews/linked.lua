@@ -903,4 +903,45 @@ function Linked.chapterHotspotsAsync(source, identity, link, cb)
     return { cancel = cancel }
 end
 
+--- 本地整本书当前读到的来源章节，用于把进度 / 标注上报到关联书。
+--- 坐标一律取进度库里关书前刚存下的那一行（和章节会话一样只读库），
+--- 不去读 ui：关书后 UI 已经拆了，网络回调里再读必然拿不到。
+--- 章映射与段评共用 chapter_map：命中直接用，没命中按章名模糊配一次并写回。
+---@param source_id string 本地书的来源 id
+---@param stable_id string 本地书 id
+---@param source ParagraphReviewSource
+---@param link ReviewLink
+---@param cb fun(target: { idx: integer, uid: string, title: string|nil, book_fraction: number, chapter_fraction: number }|nil, err: string|nil)
+---@param opts { ask: boolean|nil }|nil ask=false 时不弹选择框（关书路径上弹不出来）
+---@return { cancel: fun() }|nil
+function Linked.reportTargetAsync(source_id, stable_id, source, link, cb, opts)
+    local row = require("book.progress_db").get(source_id, stable_id)
+    if not row then cb(nil, "no progress"); return nil end
+    local title = row.chapter_title
+    if not title or title == "" then cb(nil, "no chapter title"); return nil end
+    local titles = { title }
+
+    local function deliver(toc)
+        local picked = chapterOf(link, toc, titles[1])
+        if not picked then return false end
+        cb{
+            idx = picked.idx,
+            uid = tostring(picked.uid or ""),
+            title = picked.title,
+            book_fraction = row.fraction or 0,
+            chapter_fraction = row.chapter_fraction or 0,
+        }
+        return true
+    end
+
+    -- 目录已在本地缓存时同步出结果：关书后异步回调不一定还能回来，别卡在这上面。
+    local list = require("source.toc").read(source.id, link.book_id)
+    if type(list) == "table" and #list > 0 and deliver(list) then return nil end
+
+    return Linked.tocAsync(source, link.book_id, function(toc)
+        if type(toc) ~= "table" or #toc == 0 then cb(nil, "no toc"); return end
+        if not deliver(toc) then cb(nil, "no chapter") end
+    end)
+end
+
 return Linked
