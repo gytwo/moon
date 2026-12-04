@@ -1024,13 +1024,16 @@ end
 ---@param source_id string|string[]
 ---@return table[]
 function BookDB.countsBy(column, source_id)
+    -- column 同时要拼进 SQL，所以得是 books 表上真实存在的列名（authors 不是 author）。
+    -- TermsDB 那边两个名字都认，这里只有 authors 有效；返回行的键跟着一起用 authors。
+    local col = (column == "author") and "authors" or column
     local where, args = DB.sourceClause("source_id", source_id)
-    local bucket = "CASE WHEN " .. column .. " IS NULL OR " .. column .. "='' THEN '' ELSE " .. column .. " END"
+    local bucket = "CASE WHEN " .. col .. " IS NULL OR " .. col .. "='' THEN '' ELSE " .. col .. " END"
     local result, nrows = DB.query(
         "SELECT " .. bucket .. ", COUNT(*) FROM books WHERE " .. where .. " AND deleted=0 AND hidden=0"
             .. " GROUP BY " .. bucket
-            .. " ORDER BY CASE WHEN " .. column .. " IS NULL OR " .. column .. "='' THEN 1 ELSE 0 END, "
-            .. column .. ";",
+            .. " ORDER BY CASE WHEN " .. col .. " IS NULL OR " .. col .. "='' THEN 1 ELSE 0 END, "
+            .. col .. ";",
         unpack(args)
     )
     local rows = {}
@@ -1038,6 +1041,49 @@ function BookDB.countsBy(column, source_id)
         rows[i] = { [column] = result[1][i] or "", count = tonumber(result[2][i]) or 0 }
     end
     return rows
+end
+
+--- 某个分组下的全部在架书身份（批量选择用）。隐藏和软删不进；空值分组传 ""。
+--- 本地源走 book_terms（一本书可能同时属于多个分组），其它源按单值列。
+---@param column "category"|"series"|"authors"
+---@param source_id string|string[]
+---@param value string 分组值，空串表示「无该维度」
+---@return { source_id: string, stable_id: string }[]
+function BookDB.membersOf(column, source_id, value)
+    local use_terms = source_id == "local"
+        or (type(source_id) == "table" and #source_id == 1 and source_id[1] == "local")
+    local cond, targs
+    if use_terms then
+        local TermsDB = require("book.terms_db")
+        local kind = (column == "authors") and "author" or column
+        targs = {}
+        if value == "" then
+            cond = TermsDB.notExistsClause(kind, "b")
+        else
+            cond = TermsDB.existsClause(kind, value, "b", targs)
+        end
+    elseif value == "" then
+        cond = "(" .. column .. " IS NULL OR " .. column .. "='')"
+    else
+        cond = column .. "=?"
+        targs = { value }
+    end
+    -- sourceClause 返回 (片段, args) 两个值，两个都要接住。
+    local sc_sql, sc_args = DB.sourceClause("b.source_id", source_id)
+    local qargs = {}
+    for _idx, a in ipairs(sc_args or {}) do qargs[#qargs + 1] = a end
+    for _idx, a in ipairs(targs or {}) do qargs[#qargs + 1] = a end
+    local result, nrows = DB.query(
+        "SELECT b.source_id, b.stable_id FROM books b WHERE "
+            .. sc_sql
+            .. " AND b.deleted=0 AND b.hidden=0 AND " .. cond .. ";",
+        unpack(qargs)
+    )
+    local out = {}
+    for i = 1, nrows or 0 do
+        out[#out + 1] = { source_id = result[1][i], stable_id = result[2][i] }
+    end
+    return out
 end
 
 --- 每个分组最多 per 本，供分组文件夹里的封面。第一本是最近上架的，空值与 countsBy 一样归到 ''。

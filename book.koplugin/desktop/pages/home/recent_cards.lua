@@ -107,12 +107,14 @@ end
 
 ---@class BookRecentCardPerspective : WidgetContainer
 ---@field dimen table
+---@field lighten boolean|nil false = 不提亮（设置里关掉「两侧提亮」时）
 local Perspective = WidgetContainer:extend{}
 ---@param bb BlitBuffer
 ---@param x integer
 ---@param y integer
 function Perspective:paintTo(bb, x, y)
     self[1]:paintTo(bb, x, y)
+    if self.lighten == false then return end
     -- 只提亮圆角以内：角外露的是下面邻卡 / 页面，整块提亮会在角上留白方块。
     local w, h = self.dimen.w, self.dimen.h
     local r = coverRadius(w, h)
@@ -334,6 +336,12 @@ function M.showProgress()
     return MoonSettings.get("desktop.pages.home").home_recent_cards_show_progress ~= false
 end
 
+--- 堆叠布局下两侧封面是否提亮；缺省提亮。只对堆叠有意义，立体走透视。
+---@return boolean
+function M.sideLighten()
+    return MoonSettings.get("desktop.pages.home").home_recent_cards_side_lighten ~= false
+end
+
 ---@param desktop BookDesktop
 function M:showSettings(desktop)
     local function refresh()
@@ -350,7 +358,7 @@ function M:showSettings(desktop)
     require("ui.themes.widgets.settings"):new{
         title = M.label,
         items = function()
-            return {
+            local items = {
                 {
                     title = _("布局"),
                     items = {
@@ -363,20 +371,26 @@ function M:showSettings(desktop)
                         refresh()
                     end,
                 },
-                { title = _("显示书名"), toggle = true, checked = M.showTitle(),
-                    callback = function() toggle("home_recent_cards_show_title", M.showTitle) end },
-                { title = _("显示作者"), toggle = true, checked = M.showAuthor(),
-                    callback = function() toggle("home_recent_cards_show_author", M.showAuthor) end },
-                { title = _("显示进度"), toggle = true, checked = M.showProgress(),
-                    callback = function() toggle("home_recent_cards_show_progress", M.showProgress) end },
-                { title = _("显示第一本"), toggle = true, checked = M.showFirst(),
-                    callback = function() toggle("home_recent_cards_show_first", M.showFirst) end },
-                { title = _("隐藏已读完"), toggle = true, checked = M.hideFinished(),
-                    callback = function()
-                        M.saveHideFinished(not M.hideFinished())
-                        refresh()
-                    end },
             }
+            -- 「两侧提亮」只对堆叠布局有意义；立体布局走透视，不提亮。
+            if M.layout() == "stack" then
+                items[#items + 1] = { title = _("两侧提亮"), toggle = true, checked = M.sideLighten(),
+                    callback = function() toggle("home_recent_cards_side_lighten", M.sideLighten) end }
+            end
+            items[#items + 1] = { title = _("显示书名"), toggle = true, checked = M.showTitle(),
+                callback = function() toggle("home_recent_cards_show_title", M.showTitle) end }
+            items[#items + 1] = { title = _("显示作者"), toggle = true, checked = M.showAuthor(),
+                callback = function() toggle("home_recent_cards_show_author", M.showAuthor) end }
+            items[#items + 1] = { title = _("显示进度"), toggle = true, checked = M.showProgress(),
+                callback = function() toggle("home_recent_cards_show_progress", M.showProgress) end }
+            items[#items + 1] = { title = _("显示第一本"), toggle = true, checked = M.showFirst(),
+                callback = function() toggle("home_recent_cards_show_first", M.showFirst) end }
+            items[#items + 1] = { title = _("隐藏已读完"), toggle = true, checked = M.hideFinished(),
+                callback = function()
+                    M.saveHideFinished(not M.hideFinished())
+                    refresh()
+                end }
+            return items
         end,
     }:show()
 end
@@ -528,7 +542,7 @@ local function coverCard(ctx, item, on_tap, stereo)
                 body,
             }
         else
-            body = Perspective:new{ dimen = Geom:new{ w = item.cw, h = item.ch }, body }
+            body = Perspective:new{ dimen = Geom:new{ w = item.cw, h = item.ch }, lighten = M.sideLighten(), body }
         end
     end
     return Tap.wrap(body, on_tap)

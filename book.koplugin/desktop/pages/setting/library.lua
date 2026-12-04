@@ -31,18 +31,27 @@ local RANDOM_SCOPES = {
     { value = "reading", text = _("未读 + 阅读中") },
 }
 local TAPS = {
+    { value = "none", text = _("无动作") },
     { value = "open", text = _("打开书籍") },
     { value = "detail", text = _("进入详情") },
+    { value = "menu", text = _("弹出菜单") },
+    { value = "native", text = _("KOReader 菜单") },
 }
 local MORES = {
     { value = "none", text = _("关闭") },
+    { value = "open", text = _("打开书籍") },
     { value = "detail", text = _("进入详情") },
     { value = "menu", text = _("弹出菜单") },
+    { value = "native", text = _("KOReader 菜单") },
 }
+-- 单击 / 长按 / 双击 / 更多共用这一套：「弹出菜单」是月读自己的详情操作菜单，
+-- 「KOReader 菜单」是原生文件对话框（重命名、转格式、导出高亮…），两套功能不一样。
 local EXTRA_ACTIONS = {
     { value = "none", text = _("无动作") },
     { value = "open", text = _("打开书籍") },
     { value = "detail", text = _("进入详情") },
+    { value = "menu", text = _("弹出菜单") },
+    { value = "native", text = _("KOReader 菜单") },
 }
 
 ---@param desktop table
@@ -59,6 +68,39 @@ local function toggleRow(desktop, key, icon, title, subtitle)
             toggle = conf[key],
             callback = function()
                 conf[key] = not conf[key]
+                MoonSettings.save("ui", conf)
+                desktop:updateView()
+            end,
+        })
+    end
+end
+
+--- 书库工具栏筛选开关：ui.library_filters 是数组，元素在表里即开启。
+---@param desktop table
+---@param id string series / category / author
+---@param icon string
+---@param title string
+---@param subtitle string
+---@return fun(iw: number): table
+local function filterRow(desktop, id, icon, title, subtitle)
+    return function(iw)
+        local conf = MoonSettings.get("ui")
+        local function enabled()
+            for _idx, v in ipairs(conf.library_filters or {}) do
+                if v == id then return true end
+            end
+            return false
+        end
+        return Row.widget({
+            width = iw, icon = icon, title = title, subtitle = subtitle,
+            toggle = enabled(),
+            callback = function()
+                local list, found = {}, false
+                for _idx, v in ipairs(conf.library_filters or {}) do
+                    if v == id then found = true else list[#list + 1] = v end
+                end
+                if not found then list[#list + 1] = id end
+                conf.library_filters = list
                 MoonSettings.save("ui", conf)
                 desktop:updateView()
             end,
@@ -219,6 +261,14 @@ function Library:sections(desktop)
                 _("书库工具栏显示骰子，优先从未读的书里随机抽一本")),
             choiceRow(desktop, "random_scope", "casino", _("随机范围"),
                 _("书库与首页的随机一本从哪些书里抽，已读完的不会抽到"), RANDOM_SCOPES),
+        } },
+        { title = _("筛选"), rows = {
+            filterRow(desktop, "author", "person", _("作者筛选"),
+                _("书库工具栏显示作者筛选；作者页签下自动隐藏")),
+            filterRow(desktop, "series", "collections_bookmark", _("系列筛选"),
+                _("书库工具栏显示系列筛选；系列页签下自动隐藏")),
+            filterRow(desktop, "category", "tag", _("标签筛选"),
+                _("书库工具栏显示标签筛选；分类页签下自动隐藏")),
         } },
     }
 end
