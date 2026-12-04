@@ -31,6 +31,7 @@ local InputContainer = require("ui/widget/container/inputcontainer")
 local Gesture = require("desktop.gesture")
 local Sync = require("desktop.sync")
 local TabIcons = require("desktop.tab_icons")
+local TabOrder = require("desktop.tab_order")
 local Guard = require("ui.guard")
 local Input = require("ui.input")
 local Focus = require("ui.focus")
@@ -40,6 +41,7 @@ local OverlapGroup = require("ui/widget/overlapgroup")
 local UIManager = require("ui/uimanager")
 local logger = require("utils.log")
 local Perf = require("utils.perf")
+local Night = require("utils.night")
 local _ = require("gettext")
 local Screen = Device.screen
 
@@ -172,6 +174,7 @@ local function desktopTabs()
         end
     end
     tabs[#tabs + 1] = { id = "settings", text = _("设置"), icon = "settings" }
+    tabs = TabOrder.sort(tabs)
     for _idx, tab in ipairs(tabs) do
         tab.icon_file = TabIcons.file(tab.id)
     end
@@ -200,7 +203,7 @@ end
 local function shellKey()
     return table.concat({
         Screen:getWidth(), Screen:getHeight(), tostring(MoonSettings.get("ui").ui_theme), Theme.scale(),
-        tostring(MoonSettings.get("ui").theme_preset),
+        tostring(MoonSettings.get("ui").theme_preset), tostring(Night.on()),
     }, ":")
 end
 
@@ -275,7 +278,18 @@ local function applySource(self, source)
     syncTabs(self)
     local page = self:page(self.tab)
     notify(page, "activate", true)
-    self:updateView()
+    -- 页签没换：不走 updateView。换源会把页面的列表缓存清掉，这时重建内容层只能画出
+    -- 一版「加载中 / 空」，等查询回来再画一遍——屏幕上就是先黑一下再出来。
+    -- 底栏在换源时也不变。直接让页面重拉，数据到了它自己刷那一遍。
+    local tab_changed = self.tab ~= self._view_tab
+    self._view_tab = self.tab
+    if tab_changed then
+        self:updateView()
+    elseif type(page.fetch) == "function" then
+        page:fetch()
+    else
+        self:updateView("content")
+    end
 end
 
 --- 只广播给各页。
@@ -349,7 +363,7 @@ function Desktop:onStoreChanged()
     self:updateView()
 end
 
---- 建各页与手势区，拼出第一帧（显示与刷屏由调用方 UIManager:show 负责）。
+--- 建各页与手势区。壳不在这里拼：open 紧接着 activate，这里拼完会被 activate 整页拆掉再拼一遍。
 function Desktop:init()
     self.active = false
     self._books_sync, self._stats_sync = {}, {}
@@ -367,6 +381,9 @@ function Desktop:init()
         SwipeTopBar = Gesture.range("swipe", function() return 0 end, TopBar.height),
         TapBar = Gesture.range("tap", function() return Screen:getHeight() - Tabbar.height() end, Tabbar.height),
         Swipe = Gesture.range("swipe", TopBar.height, function() return self:contentHeight() end),
+        -- 内容区空白处长按：书 / 分组自己的长按会先被子控件吃掉，落到这里的才是空白处。
+        -- 选择模式下弹原生批量菜单（文件页签里新建文件夹、全选都在这）。
+        HoldContent = Gesture.range("hold", TopBar.height, function() return self:contentHeight() end),
     }
     -- 物理翻页键（Kindle / Kobo 侧键，安卓开启音量键翻页后也映射到这里）翻当前页签。
     -- 反转翻页键、横屏键位旋转由 KOReader 设备层处理，这里收到的已是最终方向。
@@ -389,17 +406,28 @@ function Desktop:init()
     self.key_events.DesktopBack = { { Device.input.group.Back } }
     -- sendEvent 只打栈顶：手势插件 Dispatcher 动作要落到 FM 的 DeviceListener 等模块。
     self.active_widgets = { Gesture.dispatcher(self.plugin.ui) }
-    self:build()
+    syncTabs(self)
 end
 
 --- 桌面回到前台：打开后、系统唤醒（Resume 经 UIManager 广播直达，插件不要再转发，否则重复）。
---- 当前页重建一次：首页组件读到新数据；休眠时被 deactivate 取消的页内加载随 updateView 重新发起。
+--- 第一次进前台只拼一帧。之后每次唤醒重建当前页：首页组件读到新数据，休眠时被 deactivate 取消的加载重新发起。
 function Desktop:activate()
     if self.closed then return end
     self.active = true
-    notify(self.topbar, "activate")
-    notify(self:page(self.tab), "activate")
-    self:updateView()
+    require("utils.night").setDesktop(true)
+    local fresh = not self._shell
+    if fresh then
+        -- 页先标前台，build 里的 updateView 才能把首页组件启动。顶栏等壳拼完再启动，
+        -- 否则 refresh 会去换一个还不存在的层。
+        notify(self:page(self.tab), "activate")
+        self:build()
+        UIManager:setDirty(self, "ui")
+        notify(self.topbar, "activate")
+    else
+        notify(self.topbar, "activate")
+        notify(self:page(self.tab), "activate")
+        self:updateView()
+    end
     -- 扩展的前台维护（更新检查、校时等）走桌面 Resume，不在插件 init / 网络回调里抢跑。
     Ext.emit("desktop.activated", self)
     require("desktop.welcome").promptDocs(self)
@@ -411,6 +439,7 @@ Desktop.onResume = Desktop.activate
 
 function Desktop:deactivate()
     self.active = false
+    require("utils.night").setDesktop(false)
     broadcast(self, "deactivate")
 end
 --- 系统休眠广播直达（窗口在栈上）。
@@ -580,6 +609,18 @@ function Desktop:onTapBar()
     return true
 end
 
+--- 内容区空白处长按：选择模式下弹 KOReader 原生的批量菜单。
+--- 书封面 / 分组自己的长按会先被子控件吃掉，能落到这里的就是空白处。
+---@return boolean
+function Desktop:onHoldContent()
+    local FM = require("apps/filemanager/filemanager")
+    local fm = FM and FM.instance
+    if not (fm and fm.selected_files and fm.onShowPlusMenu) then return false end
+    if self.tab ~= "library" then return false end
+    require("desktop.pages.library").showPlusMenu(self.library)
+    return true
+end
+
 --- 内容区高度（扣除顶栏 + 底栏）。
 ---@return number
 function Desktop:contentHeight()
@@ -713,6 +754,7 @@ function Desktop:switchTab(id)
     -- 换页签焦点回内容区第一项（跳过顶栏），不保留上个页签的下标。
     if changed then self._focus_idx = nil end
     self.tab = id
+    self._view_tab = id
     notify(self:page(id), "activate", changed)
     self:updateView()
 end
@@ -722,6 +764,7 @@ function Desktop:build()
     local started_at = Perf.now()
     self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
     self._shell = shellKey()
+    self._view_tab = self.tab
     syncTabs(self)
     local top = self.topbar:build(self.dimen.w)
     top.overlap_offset = { 0, 0 }
@@ -751,16 +794,20 @@ function Desktop:cellCapacity()
     return math.max(self._room, 0) + 1
 end
 
---- 刷新：外壳变了整壳重建全刷；否则换内容层和底栏层，只刷顶栏以下。
-function Desktop:updateView()
+--- 刷新：外壳变了整壳重建全刷；否则按 scope 决定重画哪一块。
+--- 墨水屏整块重画又慢又闪，能不刷顶栏 / 底栏就不刷。
+---@param scope "all"|"content"|"bar"|nil 缺省 all（换内容层 + 底栏层，刷顶栏以下）
+function Desktop:updateView(scope)
     if self.closed then return end
     local started_at = Perf.now()
+    local panel_only = scope == "content"
     if shellKey() ~= self._shell then
         self:build()
         if self.active then UIManager:setDirty(self, "ui") end
     else
         syncTabs(self)
-        setLayer(self, BAR, tabbar(self))
+        local want_bar = not panel_only
+        if want_bar then setLayer(self, BAR, tabbar(self)) end
         setLayer(self, CONTENT, content(self))
         self._focus_dirty = true
         -- 壁纸底座按页签取各界面的壁纸设置；换页后顶栏底下的壁纸也要跟着换
@@ -769,7 +816,13 @@ function Desktop:updateView()
         if rescoped then backdrop.scope = self.tab end
         if self.active then
             local top_h = rescoped and 0 or TopBar.height()
-            UIManager:setDirty(self, "ui", Geom:new{ x = 0, y = top_h, w = self.dimen.w, h = self.dimen.h - top_h })
+            local bottom_h = want_bar and 0 or Tabbar.height()
+            local h = self.dimen.h - top_h - bottom_h
+            if h > 0 then
+                UIManager:setDirty(self, "ui", Geom:new{ x = 0, y = top_h, w = self.dimen.w, h = h })
+            else
+                UIManager:setDirty(self, "ui")
+            end
         end
     end
     self:syncDoubleTap()

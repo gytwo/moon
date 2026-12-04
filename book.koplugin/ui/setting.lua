@@ -44,6 +44,9 @@ return {
         -- 封面 / 列表行的「更多」：detail 进详情、menu 弹详情页右上角菜单、native 弹 KOReader 菜单、none 不显示。
         library_more = "detail",
         library_random = true,
+        -- 书库工具栏上的筛选按钮：series / tag / author，开了才出现在工具栏里。
+        -- 分组页签会额外过滤掉同维度的那个（系列页签不给系列筛选）。
+        library_filters = {},
         -- 书库显示哪些分组页签（书籍恒显示）；文件夹只对本地源生效。
         library_tabs = { "books", "author", "series", "category", "folder" },
         -- 作者 / 系列 / 分类文件夹是否用合集封面铺满整面。关了只留文件夹、组名和册数。
@@ -53,6 +56,6 @@ return {
         -- 彩屏主题色补饱和：low / standard / high / max，见 Theme.SATURATION。
         color_saturation = "standard",
     },
-    -- ui_theme 为 nil = 默认主题，见 ui.themes；theme_preset 为 nil = 默认色板（v0.2.46–48 写过的 theme_color 单色仍认，见 ui.themes.palettes）。
-    keys = { "ui_theme", "theme_preset", "theme_color" },
+    -- ui_theme 为 nil = 默认主题，见 ui.themes；theme_preset 为 nil = 默认色板（主题色只能从色板选，白天夜间成对，见 ui.themes.palettes）。
+    keys = { "ui_theme", "theme_preset" },
 }

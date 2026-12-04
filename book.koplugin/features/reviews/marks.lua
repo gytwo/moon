@@ -17,6 +17,8 @@ local PageMarks = require("reader.page_marks")
 local Perf = require("utils.perf")
 local UIManager = require("ui/uimanager")
 local logger = require("utils.log")
+local _ = require("gettext")
+local T = require("ffi/util").template
 
 local RETRY = 60
 
@@ -333,7 +335,7 @@ local function currentTarget(self)
     -- 其它章会话（京东读书）：关联了微信书城版才借
     if identity.chapter_idx then
         local link = Linked.getFor(identity)
-        if not link then return nil end
+        if not link or link.pull_reviews ~= true then return nil end
         local Lender = require("features.reviews.lender")
         local lender = Lender.get(Lender.idOf(link))
         if not (lender and lender:configured() and lender:paragraphReviewsEnabled()) then return nil end
@@ -387,6 +389,57 @@ local function fetch(self, target)
     if not done then self.job = job end
 end
 
+--- 当前登录账号的昵称。来源的设置模块自己会报（账号页用的就是它），取不到留空。
+---@param identity BookIdentity|nil
+---@return string
+local function accountName(identity)
+    local source_id = identity and identity.source_id
+    if not source_id then return "" end
+    local ok, mod = pcall(function()
+        return require("desktop.pages.setting.source").loadSetting(source_id)
+    end)
+    if not ok or type(mod) ~= "table" or type(mod.rowStatus) ~= "function" then return "" end
+    local got, status = pcall(mod.rowStatus)
+    if not got or type(status) ~= "string" then return "" end
+    -- 未登录时它回的是提示文案，不是名字。
+    if status == "" or status:find(_("未登录"), 1, true) then return "" end
+    return status
+end
+
+--- 点开一处标记。
+--- 自己的笔记（pull_own_notes 拉回来的）内容就在 spot.note 里，直接摆成弹窗第一行；
+--- 同一句若也有段评（spot.total > 0），后面照常联网续拉，两样都看得到。
+---@param identity BookIdentity
+---@param spot table
+local function openSpot(identity, spot)
+    local Sheet = require("features.reviews.sheet")
+    if not spot.own then
+        Sheet.open(identity, spot)
+        return
+    end
+    -- 标题跟随弹窗的命名习惯：「来源 · 笔记」。
+    local source_id = identity and identity.source_id
+    local meta = source_id and require("source.registry").meta(source_id) or nil
+    local title = meta and T(_("%1 · 笔记"), meta.name) or _("笔记")
+    local lead = {}
+    local note = spot.note
+    if type(note) == "string" and note ~= "" then
+        -- 作者就是当前登录账号：这些是本人账号下的想法，登录时已经拿到了昵称。
+        lead[1] = {
+            id = "", author = accountName(identity), content = note,
+            time = spot.datetime or "", likes = 0, replies = 0,
+        }
+    end
+    -- 同一句确实还有段评（total > 0）才交给弹窗续拉，笔记摆在第一行，标题由弹窗拼成
+    -- 「笔记 + 段评 · 共 N 条」；没有段评就走 snapshot，标题只写笔记，也不发任何请求。
+    if (tonumber(spot.total) or 0) > 0 then
+        -- 没有想法的纯划线不进 lead，标题就不该提「笔记」。
+        Sheet.open(identity, spot, { lead = #lead > 0 and lead or nil })
+    else
+        Sheet.open(identity, spot, { snapshot = lead, title = title })
+    end
+end
+
 --- 视口变了就重算屏上标记；目标变了重新拉取，失败的到点再拉。
 function ReviewMarks:updateView()
     local target = currentTarget(self)
@@ -411,7 +464,7 @@ function ReviewMarks:updateView()
             boxes = placement.boxes,
             badge = entry.spot.badge,
             heading = entry.spot.heading,
-            tap = function() require("features.reviews.sheet").open(entry.identity, entry.spot) end,
+            tap = function() openSpot(entry.identity, entry.spot) end,
         }
     end
     self.current = marks
@@ -423,15 +476,20 @@ end
 function ReviewMarks:marks()
     self:updateView()
     local conf = require("utils.settings").get("features.reviews")
-    local style, gray, alpha, offset = MarkStyle.resolve(conf, require("features.reviews.setting").KEYS)
+    local keys = require("features.reviews.setting").KEYS
+    local style, gray, alpha, offset = MarkStyle.resolve(conf, keys)
+    local thick, length = MarkStyle.extras(conf, keys)
     local bubble = math.floor(conf.bubble_opacity * 255 / 100 + 0.5)
     local bubble_fill = conf.bubble_fill ~= false
     for i = #self.current, 1, -1 do
         local mark = self.current[i]
-        if mark.spot.total == 0 and not mark.heading then
+        -- total=0 又没有标题的是"没有段评"的空热点，丢掉；自己的划线也是 total=0，
+        -- 但它带 own 标记，要留下来（只读展示，点开显示自己的笔记）。
+        if mark.spot.total == 0 and not mark.heading and not mark.spot.own then
             table.remove(self.current, i)
         else
             mark.style, mark.gray, mark.offset = style, gray, offset
+            mark.thick, mark.length = thick, length
             mark.alpha = mark.badge and bubble or alpha
             mark.bubble_fill = bubble_fill
         end
