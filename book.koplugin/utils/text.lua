@@ -258,13 +258,11 @@ local NAMED_ENTITIES = {
 ---@return string
 function Text.xmlDecode(s)
     return (tostring(s or ""):gsub("&(#?[%w]+);", function(name)
-        local named = NAMED_ENTITIES[name]
-        if named then return named end
         local hex = name:match("^#[xX](%x+)$")
         if hex then return utf8char(tonumber(hex, 16) or 0) end
         local dec = name:match("^#(%d+)$")
         if dec then return utf8char(tonumber(dec) or 0) end
-        return nil
+        return NAMED_ENTITIES[name]
     end))
 end
 

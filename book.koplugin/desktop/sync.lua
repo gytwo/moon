@@ -197,10 +197,9 @@ local function onBooksSynced(desktop, source, flight, manual, result, err)
     local changed = (result.pulled or 0) + (result.pushed or 0) + (result.hidden or 0)
     logger.dbg("book shelf refresh done", source.id, "changed", changed)
     -- 计数全 0 = 本地书架未变。非 0 也可能只是全量对账，首页组件自己比对显示数据再决定重建。
-    -- 只广播事件，不在这里 updateView：shelf_changed 会把 state 清空，紧接着重画会先闪一版
-    -- 空列表，等 fetch 回来再画一次。交给 Library:fetch 的 done() 在拿到数据后刷这一遍。
     if changed == 0 then return end
     desktop:onEvent("shelf_changed")
+    if desktop.tab == "library" then desktop:updateView() end
 end
 
 --- 同步书架。queued 时入任务队列，follow 时前台跟随；force 为源级全量。
@@ -267,8 +266,8 @@ local function syncBooks(desktop, source, opts)
                         return start(report, function(up_err)
                             finish({ ok = up_err == nil, err = up_err })
                             if desktop.closed then return end
-                            -- 同上：只广播，重画交给 Library:fetch 的 done()。
                             desktop:onEvent("shelf_changed")
+                            if desktop.tab == "library" then desktop:updateView() end
                         end)
                     end,
                 }
@@ -414,17 +413,17 @@ function Sync.refresh(desktop, force)
         syncBooks(desktop, target, {
             force = force,
             queued = true,
-            -- 一律不前台跟随：刷新是后台活，弹进度窗只会让用户多点一次「后台运行」。
-            -- 进度看顶栏任务，出结果用 toast 告知。
-            follow = false,
+            follow = #list == 1,
             title = target.name .. " · " .. label,
         })
     end
-    local done_toast = force and _("正在全量同步 %1 个数据源，可在顶栏查看进度")
-        or _("正在同步 %1 个数据源，可在顶栏查看进度")
-    require("ui.themes.widgets.toast"):new{
-        text = T(done_toast, #list), timeout = 2,
-    }:show()
+    if #list > 1 then
+        local toast = force and _("正在全量同步 %1 个数据源，可在顶栏查看进度")
+            or _("正在增量同步 %1 个数据源，可在顶栏查看进度")
+        require("ui.themes.widgets.toast"):new{
+            text = T(toast, #list), timeout = 2,
+        }:show()
+    end
 end
 
 --- 桌面关闭：取消还在等的半联网重试。

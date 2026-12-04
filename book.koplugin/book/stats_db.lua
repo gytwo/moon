@@ -1234,28 +1234,4 @@ function StatsDB.markSynced(ids)
     end) == true
 end
 
---- 把若干行的归属改到另一本书名下（本地书借来源书上报道具用）。
---- only_pending=true 时只动尚未同步的行，避免把已经推上去的行改回去。
----@param ids number[]
----@param source_id string
----@param stable_id string
----@param only_pending boolean|nil
----@return boolean
-function StatsDB.rehome(ids, source_id, stable_id, only_pending)
-    if #ids == 0 then return false end
-    local suffix = only_pending and " AND sync_status=0" or ""
-    return DB.transaction(function()
-        for start = 1, #ids, 500 do
-            local batch = { unpack(ids, start, math.min(start + 499, #ids)) }
-            local args = { source_id, stable_id }
-            for _idx, id in ipairs(batch) do args[#args + 1] = id end
-            if not DB.exec("UPDATE reading_stats SET source_id=?, stable_id=?" .. suffix
-                .. " WHERE id IN (" .. string.rep("?", #batch, ",") .. ");", unpack(args)) then
-                return false
-            end
-        end
-        return true
-    end) == true
-end
-
 return StatsDB

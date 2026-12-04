@@ -79,14 +79,6 @@ local function refresh(desktop)
     if ui then
         Bars.syncTopMargin(ui)
         Bars.syncBottomHeight(ui)
-        -- 底栏是塞进 ReaderFooter 的 widget，布局 / 高度变了要重建它才画得对。
-        local footer = ui.view and ui.view.footer
-        if footer and type(footer.updateFooterContainer) == "function" then
-            footer:updateFooterContainer()
-            if type(footer.refreshFooter) == "function" then
-                footer:refreshFooter(true, false)
-            end
-        end
     end
     refreshReaderUi()
     desktop:updateView()

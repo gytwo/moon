@@ -9,7 +9,7 @@
 三套主题的键集合完全一致（tests/ui/themes 校验），组件只读键、不判断主题 id。
 当前主题读 ui.ui_theme，未设或写错回落 paper。
 彩色渲染开启时，导航、图标、标题、书名和统计共用一个主题色（色板见
-ui/themes/palettes.lua，含墨黑）；正文保持黑白。每个色板白天夜间各一个主题色，不支持自定义。
+ui/themes/palettes.lua，含墨黑）；正文保持黑白。没选过色板时用旧 theme_color。
 彩色令牌按主题缓存，不改原始灰度令牌。彩屏（Kindle Color / Kaleido）会把颜色
 冲淡，主题色在收口处经 Theme.vivid 按 ui.color_saturation（低 / 标准 / 高 / 极致）
 补饱和后再派生，存量配置不迁移；缺省「标准」= 原先的 1.7 倍。
@@ -121,101 +121,17 @@ function Theme.chrome(muted)
     return muted or t.color.muted
 end
 
-local NIGHT_KEYS = {
-    page = true, ink = true, accent = true, muted = true, faint = true, disabled = true, rule = true,
-    bg = true, border_color = true, shadow_color = true, track = true, fill = true,
-}
-
---- 饱和度低于它的颜色算「偏灰、偏白」，夜间翻转明暗；更艳的颜色保持原样。
-local NIGHT_GRAY_SATURATION = 0.25
-
---- 夜间色：灰度翻转明暗；偏灰偏白的彩色保持色相翻转明度；艳色不动。
----@param value number
----@return number
-local function nightValue(value)
-    if value <= 0xFF then return 0xFF - value end
-    local r, g, b = math.floor(value / 0x10000) / 255, math.floor(value / 0x100) % 0x100 / 255, value % 0x100 / 255
-    local max, min = math.max(r, g, b), math.min(r, g, b)
-    if max > 0 and (max - min) / max >= NIGHT_GRAY_SATURATION then return value end
-    local l = (max + min) / 2
-    local d = max - min
-    local h, sat = 0, 0
-    if d > 0 then
-        sat = d / (1 - math.abs(2 * l - 1))
-        if max == r then h = ((g - b) / d) % 6
-        elseif max == g then h = (b - r) / d + 2
-        else h = (r - g) / d + 4 end
-    end
-    local nl = 1 - l
-    local c = (1 - math.abs(2 * nl - 1)) * sat
-    local x = c * (1 - math.abs(h % 2 - 1))
-    local m = nl - c / 2
-    local rr, gg, bb
-    if h < 1 then rr, gg, bb = c, x, 0
-    elseif h < 2 then rr, gg, bb = x, c, 0
-    elseif h < 3 then rr, gg, bb = 0, c, x
-    elseif h < 4 then rr, gg, bb = 0, x, c
-    elseif h < 5 then rr, gg, bb = x, 0, c
-    else rr, gg, bb = c, 0, x end
-    local function byte(v) return math.max(0, math.min(255, math.floor((v + m) * 255 + 0.5))) end
-    return byte(rr) * 0x10000 + byte(gg) * 0x100 + byte(bb)
-end
-
-local function nightCopy(source, override)
-    local out = {}
-    for key, value in pairs(source) do
-        if type(value) == "table" then
-            out[key] = nightCopy(value, type(override) == "table" and override[key] or nil)
-        elseif type(value) == "number" and NIGHT_KEYS[key] then
-            out[key] = nightValue(value)
-        else
-            out[key] = value
-        end
-    end
-    if type(override) == "table" then
-        for key, value in pairs(override) do
-            if type(value) == "number" then out[key] = value end
-        end
-    end
-    return out
-end
-
-local nighted = setmetatable({}, { __mode = "k" })
-
---- 夜间令牌：主题文件里的 night 表（同结构，只写要换的颜色）优先，
---- 其余灰、白类颜色自动翻转明暗，艳色保持。
----@param t table
----@return table
-local function nightTokens(t)
-    local hit = nighted[t]
-    if not hit then
-        hit = nightCopy(t, t.night)
-        hit.id, hit.night = t.id, nil
-        nighted[t] = hit
-    end
-    return hit
-end
-
---- 当前主题令牌表。夜间返回夜间令牌。
----@return table
-function Theme.current()
-    local day = Theme.currentDay()
-    if require("utils.night").on() then return nightTokens(day) end
-    return day
-end
-
---- 白天令牌表。彩色时全场共用一个主题色（色板见 ui/themes/palettes.lua）：
+--- 当前主题令牌表。彩色时全场共用一个主题色（色板见 ui/themes/palettes.lua）：
 --- 按钮、图标、标题、导航、统计全部取 accent——分角色着色实测看不出区别，不值一套管线，别再拆。
 ---@return table
-function Theme.currentDay()
+function Theme.current()
     local base = Theme.get(Theme.id())
     if not Theme.colorful() then return base end
     local conf = MoonSettings.get("ui")
-    local signature = tostring(conf.theme_preset) .. ":" .. tostring(conf.color_saturation)
+    local signature = tostring(conf.theme_preset) .. ":" .. tostring(conf.theme_color)
+        .. ":" .. tostring(conf.color_saturation)
     if not colored[base.id] or colored[base.id].signature ~= signature then
-        local palettes = require("ui.themes.palettes")
-        local accent = Theme.vivid(palettes.color(conf.theme_preset))
-        local night_accent = Theme.vivid(palettes.night(conf.theme_preset))
+        local accent = Theme.vivid(require("ui.themes.palettes").color(conf.theme_preset, conf.theme_color))
         local t = {}
         for key, value in pairs(base) do t[key] = value end
         t.color = {}
@@ -240,36 +156,6 @@ function Theme.currentDay()
         t.progress = {}
         for key, value in pairs(base.progress) do t.progress[key] = value end
         t.progress.fill, t.progress.border_color = accent, accent
-        -- 夜间主题色：覆盖到主题自己的 night 表上。主按钮在亮色底上字改深，其余沿用夜间令牌的翻转。
-        local night = {}
-        local function merge(into, from)
-            for key, value in pairs(from or {}) do
-                if type(value) == "table" then
-                    into[key] = type(into[key]) == "table" and into[key] or {}
-                    merge(into[key], value)
-                else
-                    into[key] = value
-                end
-            end
-        end
-        merge(night, base.night)
-        local nsel = {}
-        if base.selected.bg == base.color.ink then nsel.bg = night_accent end
-        if base.selected.ink == base.color.ink then nsel.ink = night_accent end
-        merge(night, {
-            color = { accent = night_accent },
-            button = {
-                normal = { ink = night_accent, border_color = night_accent },
-                primary = { bg = night_accent, ink = 0, border_color = night_accent },
-                ghost = { ink = night_accent },
-            },
-            selected = nsel,
-            card = { border_color = night_accent },
-            raised = { border_color = night_accent },
-            dialog = { border_color = night_accent },
-            progress = { fill = night_accent, border_color = night_accent },
-        })
-        t.night = night
         colored[base.id] = { signature = signature, tokens = t }
     end
     return colored[base.id].tokens

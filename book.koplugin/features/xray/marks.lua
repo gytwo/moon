@@ -321,14 +321,12 @@ function Marks:marks()
     self:updateView()
     if #self._marks == 0 then return {} end
     local conf = require("utils.settings").get("features.xray")
-    local keys = require("features.xray.setting").KEYS
-    local style, gray, alpha, offset = MarkStyle.resolve(conf, keys)
-    local thick, length = MarkStyle.extras(conf, keys)
+    local style, gray, alpha, offset = MarkStyle.resolve(conf, require("features.xray.setting").KEYS)
     local out = {}
     for _idx, mark in ipairs(self._marks) do
         out[#out + 1] = {
             boxes = { mark.box },
-            style = style, gray = gray, alpha = alpha, offset = offset, thick = thick, length = length,
+            style = style, gray = gray, alpha = alpha, offset = offset,
             tap = function() require("features.xray.ui").showEntity(mark.entity) end,
         }
     end

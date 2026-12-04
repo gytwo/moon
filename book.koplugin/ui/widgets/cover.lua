@@ -106,10 +106,6 @@ function CoverCell.build(ctx, book, slot_w, cw, ch, on_open, show_status, show_t
         -- 图书馆右下角「更多」进详情（角标自带点击区，先于整卡收到点按）；书城整卡即详情，不画「更多」。
         more = status and CoverCell.moreAction(ctx, book, lib and lib.more),
         show_parent = ctx.desktop,
-        -- 选择模式下压暗封面：dim_path 传进去后遮罩自己每帧查当前选中状态，
-        -- 勾选变化只需重画那一格，不用重建整页。
-        dim = lib and lib.dim == true,
-        dim_path = lib and lib.dim_path or nil,
     }
     if lib and lib.kobo then
         -- Kobo：封面上不留东西，下载 / 缓存状态、进度、更多都收到封面下一行。

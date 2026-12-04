@@ -27,7 +27,6 @@ local LineWidget = require("ui/widget/linewidget")
 local OverlapGroup = require("ui/widget/overlapgroup")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
-local Widget = require("ui/widget/widget")
 local Book = require("ui.widgets.book")
 local Theme = require("ui.themes")
 local Box = require("ui.themes.widgets.box")
@@ -212,10 +211,8 @@ end
 ---@param cw number
 ---@param ch number
 ---@param on_tap fun()
----@param on_hold fun()|nil 长按（选择模式下一键选中整组）
----@param dim boolean|nil 整组都被选中时压暗卡片
 ---@return table
-function Rows.folder(ctx, books, name, count, slot_w, cw, ch, on_tap, on_hold, dim)
+function Rows.folder(ctx, books, name, count, slot_w, cw, ch, on_tap)
     local t = Theme.current()
     local pad = Theme.px(t.space.sm)
     local border = math.max(1, Theme.px(1))
@@ -341,24 +338,10 @@ function Rows.folder(ctx, books, name, count, slot_w, cw, ch, on_tap, on_hold, d
         padding = 0,
         face,
     }
-    local card = Tap.wrap(CenterContainer:new{
+    return Tap.wrap(CenterContainer:new{
         dimen = Geom:new{ w = slot_w, h = ch },
         col,
-    }, on_tap, on_hold)
-    -- 整组都被选中时给卡片盖同样的半透明白，和书籍封面保持一致。
-    if dim then
-        local Veil = Widget:extend{}
-        function Veil:paintTo(bb, x, y)
-            local vw, vh = self.dimen.w, self.dimen.h
-            if vw < 1 or vh < 1 or not bb.lightenRect then return end
-            bb:lightenRect(x, y, vw, vh, 0.55)
-        end
-        local group = OverlapGroup:new{ dimen = Geom:new{ w = slot_w, h = ch }, allow_mirroring = false }
-        group[1] = card
-        group[2] = Veil:new{ dimen = Geom:new{ w = slot_w, h = ch } }
-        return group
-    end
-    return card
+    }, on_tap)
 end
 
 --- 分组名称行高（含分隔线）。
@@ -372,15 +355,13 @@ end
 ---@param count number
 ---@param w number
 ---@param on_tap fun()
----@param on_hold fun()|nil 长按（选择模式下一键选中整组）
 ---@return table
-function Rows.group(name, count, w, on_tap, on_hold)
+function Rows.group(name, count, w, on_tap)
     return Row.widget{
         width = w,
         title = name,
         status = T(_("%1 本书"), count),
         callback = on_tap,
-        hold_callback = on_hold,
     }
 end
 

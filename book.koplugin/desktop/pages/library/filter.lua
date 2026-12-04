@@ -263,15 +263,4 @@ function Filter.openTag(anchor, data, filter, on_pick)
         "category", "uncategorized", data.tag_counts, filter, on_pick)
 end
 
---- 作者下拉（多选）：全部 / 未知作者 / 具体作者。勾选即回调，不关窗。
----@param anchor table 按钮矩形
----@param data table filtersAsync 返回的 data
----@param filter table 当前筛选条件（不修改，回调拿副本）
----@param on_pick fun(filter: table)
----@return table list
-function Filter.openAuthor(anchor, data, filter, on_pick)
-    return openMulti(anchor, _("全部作者"), _("未知作者（%1）"),
-        "author", "unauthor", data.author_counts, filter, on_pick)
-end
-
 return Filter

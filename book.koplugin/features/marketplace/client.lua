@@ -49,29 +49,14 @@ function Client.decodeJson(text)
     return data
 end
 
---- 请求带 Accept-Encoding: gzip 时按响应头解压（turbo 不会自己解）。
----@param body string
----@param res table|nil
----@return string|nil, string|nil
-local function gunzip(body, res)
-    local encoding = res and Request.header(res, "Content-Encoding")
-    if not encoding or encoding:lower() ~= "gzip" then return body end
-    local out = {}
-    local total, err = require("utils.inflate").stream(body, 0, #body, 31, function(chunk)
-        out[#out + 1] = chunk
-    end)
-    if not total then return nil, err end
-    return table.concat(out)
-end
-
---- GET 指定相对路径并解码 JSON。目录一页 100KB，明文收发会让主线程卡 400ms，gzip 后约 18KB。
+--- GET 指定相对路径并解码 JSON。
 ---@param path string 以 / 开头
 ---@param cb fun(data: table|nil, err: string|nil, res: table|nil)
 ---@return table job
 function Client.getJson(path, cb)
     local url = Client.BASE_URL .. path
     return Request.get(url, {
-        headers = { Accept = "application/json", ["Accept-Encoding"] = "gzip" },
+        headers = { Accept = "application/json" },
         allow_redirects = true,
         cache_ttl = 0,
     }, function(body, err, res)
@@ -79,10 +64,9 @@ function Client.getJson(path, cb)
             cb(nil, Client.classify(err, res), res)
             return
         end
-        local text, inflate_err = gunzip(body, res)
-        local data, parse_err = Client.decodeJson(text)
+        local data, parse_err = Client.decodeJson(body)
         if not data or type(data) ~= "table" then
-            cb(nil, parse_err or inflate_err or "not_json", res)
+            cb(nil, parse_err or "not_json", res)
             return
         end
         cb(data, nil, res)
@@ -90,23 +74,20 @@ function Client.getJson(path, cb)
 end
 
 --- 按页拉取全部插件目录，供离线浏览、搜索与更新比对。
----@param cb fun(items: table[]|nil, err: string|nil, synced: string|nil)
+---@param cb fun(items: table[]|nil, err: string|nil)
 ---@param on_progress (fun(done: integer, total: integer))|nil
----@param known_synced string|nil 上次保存的 x-store-synced-at；首页响应头与它一致就不再拉后面的页，回 cb(nil, "unchanged")
 ---@return table job
-function Client.listPlugins(cb, on_progress, known_synced)
+function Client.listPlugins(cb, on_progress)
     local cancelled = false
     local current
     local all, seen = {}, {}
     local page = 1
-    local synced
 
     local function fetchPage()
         if cancelled then return end
         local path = string.format("/api/v1/store/plugins?page=%d&pageSize=%d", page, Client.PAGE_SIZE)
-        current = Client.getJson(path, function(data, err, res)
+        current = Client.getJson(path, function(data, err)
             if cancelled then return end
-            synced = synced or (res and Request.header(res, "X-Store-Synced-At"))
             if err or type(data) ~= "table" or type(data.data) ~= "table" then
                 cb(nil, err or "not_json")
                 return
@@ -118,10 +99,6 @@ function Client.listPlugins(cb, on_progress, known_synced)
                     seen[row.uid] = true
                     all[#all + 1] = row
                 end
-            end
-            if page == 1 and known_synced and synced and synced == known_synced then
-                cb(nil, "unchanged")
-                return
             end
             if #all == 0 then
                 -- 空目录不是成功：否则 saveCache 会清空本地库。
@@ -139,7 +116,7 @@ function Client.listPlugins(cb, on_progress, known_synced)
                 fetchPage()
                 return
             end
-            cb(all, nil, synced)
+            cb(all, nil)
         end)
     end
 

@@ -479,10 +479,7 @@ local function apply(entries, cache, p, hash, result)
         local spot = entries[tonumber(key)].spot
         if not cache.logged[spot] then
             cache.logged[spot] = true
-            -- 本地有、云端无：不记日志。
-            if why ~= "differs" then
-                logger.info("book.reviews unmatched", why, "page", p, "quote", spot.text)
-            end
+            logger.info("book.reviews unmatched", why, "page", p, "quote", spot.text)
         end
     end
     -- 失败也记已扫：否则每次重绘都再开一个必败的子进程。
@@ -617,78 +614,6 @@ local function chapterOf(link, remote_toc, local_title)
     return best
 end
 
---- 自己的划线（含私密）并进同一批标记。
---- 云端 bookmarklist 一次就能拿到整本的划线，比按章拉段评省事；这里只挑出与
---- 当前这批来源章对得上的，转成和热点同样的 spot 结构交给上层定位。
----@param ui table
----@param source ParagraphReviewSource
----@param link ReviewLink
----@param chapter BookChapter
----@param identity BookIdentity 来源侧身份（chapter_idx = chapter.idx）
----@param key string
----@param cache ReviewLinkCache
----@param entries ReviewEntry[]
----@param redraw fun()
----@param hotspots WechatReviewHotspot[]|nil 本章的段评热点，用来记下同句的段评条数
-function Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, entries, redraw, hotspots)
-    if link.pull_own_notes ~= true then return end
-    -- 扩展源没装或建不出来时 source 是 nil：这一项就是没有数据，不是错误。
-    if type(source) ~= "table" or type(source.pullNotesAsync) ~= "function" then return end
-    cache.own_notes = cache.own_notes or {}
-    cache.own_loading = cache.own_loading or {}
-    -- 同句的段评条数每次现算：段评是异步拉的，笔记缓存时它可能还没到，
-    -- 把当时的 0 固化下来，之后再有点评也不会续拉。
-    local total_by_range = {}
-    for _spot_idx, spot in ipairs(hotspots or {}) do
-        if spot.range then total_by_range[spot.range] = spot.total or 0 end
-    end
-    local notes = cache.own_notes[key]
-    if notes then
-        for _idx, spot in ipairs(notes) do
-            spot.total = total_by_range[spot.range] or 0
-            entries[#entries + 1] = { identity = identity, spot = spot }
-        end
-        return
-    end
-    local loading = cache.own_loading[key]
-    if loading and not (type(loading) == "number" and os.time() - loading >= RETRY) then return end
-    local done = false
-    -- 拉整本：一次请求换全部划线，再挑本章的。
-    local job = source:pullNotesAsync({ source_id = source.id, stable_id = link.book_id, source = source },
-        function(annotations, err)
-            done = true
-            if not annotations then
-                logger.warn("book.reviews own notes failed", err)
-                cache.own_loading[key] = os.time()
-                return
-            end
-            cache.own_loading[key] = nil
-            -- toAnnotations 已把云端章 uid 换成来源目录里的章号（Toc.index），
-            -- 和 chapter.idx 同一套编号，直接比即可。
-            -- total 不在这里定死：段评可能还没拉回来，交给下次进 appendOwnNotes 时现算。
-            local list = {}
-            for _idx, ann in ipairs(annotations) do
-                local range, text = ann.wr_range, ann.text
-                if type(range) == "string" and range ~= ""
-                        and type(text) == "string" and text ~= ""
-                        and tonumber(ann.chapter_idx) == chapter.idx then
-                    list[#list + 1] = {
-                        range = range,
-                        text = text,
-                        total = 0,
-                        own = true,
-                        note = ann.note,
-                        datetime = ann.datetime,
-                    }
-                end
-            end
-            cache.own_notes[key] = list
-            logger.info("book.reviews own notes", chapter.idx, chapter.title, "count", #list)
-            redraw()
-        end)
-    if not done then cache.own_loading[key] = job end
-end
-
 --- 当前页附近该来源章的热点；还没拉的发起后台拉取（拉到后 redraw），失败的过 RETRY 秒再试。
 ---@param ui table
 ---@param source ParagraphReviewSource
@@ -726,36 +651,24 @@ function Linked.entries(ui, source, link, toc, cache, redraw)
     for _idx, chapter in ipairs(chapters) do
         local identity = { source_id = source.id, stable_id = book_id, chapter_idx = chapter.idx, source = source }
         local key = book_id .. "\0" .. tostring(chapter.uid)
-        -- 两个数据源各有自己的开关：拉取段评（他人，公开）、拉取笔记（含私密）。
-        -- 各自缺席就整块不拉，用户可以只看其中一边。
-        local hotspots
-        if link.pull_reviews == true then
-            hotspots = cache.hotspots[key]
-            local loading = cache.loading[key]
-            if not hotspots and (not loading or (type(loading) == "number" and os.time() - loading >= RETRY)) then
-                local done = false
-                local job = source:paragraphHotspotsAsync(identity, function(fetched, err)
-                    done = true
-                    if not fetched then
-                        logger.warn("book.reviews chapter failed", chapter.idx, err)
-                        cache.loading[key] = os.time()
-                        return
-                    end
-                    cache.loading[key] = nil
-                    cache.hotspots[key] = fetched
-                    logger.info("book.reviews chapter", chapter.idx, chapter.title, "hotspots", #fetched)
-                    redraw()
-                end)
-                if not done then cache.loading[key] = job end
-            end
-        end
-        -- 自己的笔记排在段评前面：绘制先到先占位，同一句两样都有时点按落在笔记上，
-        -- 弹窗里再把自己的想法摆第一行、段评接在后面。
-        Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, entries, redraw, hotspots)
+        local hotspots, loading = cache.hotspots[key], cache.loading[key]
         if hotspots then
-            for _spot_idx, spot in ipairs(hotspots) do
-                entries[#entries + 1] = { identity = identity, spot = spot }
-            end
+            for _spot_idx, spot in ipairs(hotspots) do entries[#entries + 1] = { identity = identity, spot = spot } end
+        elseif not loading or (type(loading) == "number" and os.time() - loading >= RETRY) then
+            local done = false
+            local job = source:paragraphHotspotsAsync(identity, function(fetched, err)
+                done = true
+                if not fetched then
+                    logger.warn("book.reviews chapter failed", chapter.idx, err)
+                    cache.loading[key] = os.time()
+                    return
+                end
+                cache.loading[key] = nil
+                cache.hotspots[key] = fetched
+                logger.info("book.reviews chapter", chapter.idx, chapter.title, "hotspots", #fetched)
+                redraw()
+            end)
+            if not done then cache.loading[key] = job end
         end
     end
     return entries
@@ -843,14 +756,7 @@ function Linked.target(ui, cache, redraw)
     local targets = {}
     for _idx, link in ipairs(Linked.list(ui)) do
         local source = Lender.get(link.source_id) --[[@as ParagraphReviewSource|nil]]
-        -- 两个数据源各有自己的开关，任一开着就要建 target：
-        --   拉取段评      走来源全局的「显示段评」，再由这本书自己的开关放行；
-        --   拉取我的划线  与「显示段评」无关 —— 那是自己的数据，不是别人的评论。
-        local want_reviews = link.pull_reviews == true and source ~= nil
-            and source:configured() and source:paragraphReviewsEnabled()
-        local want_own = link.pull_own_notes == true and source ~= nil
-            and source:configured() and type(source.pullNotesAsync) == "function"
-        if want_reviews or want_own then
+        if source and source:configured() and source:paragraphReviewsEnabled() then
             targets[#targets + 1] = linkTarget(ui, link, source, cache, redraw)
         end
     end
@@ -992,47 +898,6 @@ function Linked.chapterHotspotsAsync(source, identity, link, cb)
     end)
     if own_job then jobs[#jobs + 1] = own_job end
     return { cancel = cancel }
-end
-
---- 本地整本书当前读到的来源章节，用于把进度 / 标注上报到关联书。
---- 坐标一律取进度库里关书前刚存下的那一行（和章节会话一样只读库），
---- 不去读 ui：关书后 UI 已经拆了，网络回调里再读必然拿不到。
---- 章映射与段评共用 chapter_map：命中直接用，没命中按章名模糊配一次并写回。
----@param source_id string 本地书的来源 id
----@param stable_id string 本地书 id
----@param source ParagraphReviewSource
----@param link ReviewLink
----@param cb fun(target: { idx: integer, uid: string, title: string|nil, book_fraction: number, chapter_fraction: number }|nil, err: string|nil)
----@param opts { ask: boolean|nil }|nil ask=false 时不弹选择框（关书路径上弹不出来）
----@return { cancel: fun() }|nil
-function Linked.reportTargetAsync(source_id, stable_id, source, link, cb, opts)
-    local row = require("book.progress_db").get(source_id, stable_id)
-    if not row then cb(nil, "no progress"); return nil end
-    local title = row.chapter_title
-    if not title or title == "" then cb(nil, "no chapter title"); return nil end
-    local titles = { title }
-
-    local function deliver(toc)
-        local picked = chapterOf(link, toc, titles[1])
-        if not picked then return false end
-        cb{
-            idx = picked.idx,
-            uid = tostring(picked.uid or ""),
-            title = picked.title,
-            book_fraction = row.fraction or 0,
-            chapter_fraction = row.chapter_fraction or 0,
-        }
-        return true
-    end
-
-    -- 目录已在本地缓存时同步出结果：关书后异步回调不一定还能回来，别卡在这上面。
-    local list = require("source.toc").read(source.id, link.book_id)
-    if type(list) == "table" and #list > 0 and deliver(list) then return nil end
-
-    return Linked.tocAsync(source, link.book_id, function(toc)
-        if type(toc) ~= "table" or #toc == 0 then cb(nil, "no toc"); return end
-        if not deliver(toc) then cb(nil, "no chapter") end
-    end)
 end
 
 return Linked

@@ -11,7 +11,7 @@
 平铺背景图接口：按屏幕尺寸渲染成 PNG 交给 `document:setBackgroundImage`，正文直接画在图上。
 夜间这张图按原样进排版引擎（灰度不走它的反色）。不透明白底会盖住已经反成浅色的正文，
 所以夜间先压暗再写 PNG。
-只有 crengine 文档（EPUB / TXT / HTML 等）有这个接口，PDF / 漫画不生效；打开书时设置，开着书改设置会立即重铺。
+只有 crengine 文档（EPUB / TXT / HTML 等）有这个接口，PDF / 漫画不生效；打开书时设置，改开关下次开书生效。
 两件与刷新相关的事：
 1. `setBackgroundImage` 把整屏背景计入 drawn-images；KOReader 用 coverage≥7.5% 判「图片页」
    （dither / 可选每页全刷）。阅读壁纸不是正文图，装上后要从统计里扣掉这一屏。
@@ -37,7 +37,6 @@
 
 local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
-local Night = require("utils.night")
 local lfs = require("libs/libkoreader-lfs")
 local Image = require("utils.image")
 local MoonSettings = require("utils.settings")
@@ -63,10 +62,6 @@ end
 local function save()
     MoonSettings.save("features.wallpaper", conf())
     M.invalidate()
-    -- 开着书改阅读背景（阅读里的设置页）立即生效，不用等下次开书
-    local ReaderUI = package.loaded["apps/reader/readerui"]
-    local ui = ReaderUI and ReaderUI.instance
-    if ui and ui.book and ui.document and not ui.tearing_down then M.onReaderReady(ui.book) end
 end
 
 -- ── 全局：图 / 铺法 / 透明度 ──────────────
@@ -333,18 +328,35 @@ function M.path(scope)
     return (resolved[id] or nil) --[[@as string|nil]]
 end
 
---- 墨水屏跟画布走。彩屏保留 RGB32。
+--- 墨水屏跟画布走。彩屏白天保留 RGB32；夜间压成灰度，避免整屏彩色再叠反色。
 --- BB4 不能改类型，否则 C 贴图直接退出。
 ---@param bpp integer|nil
 ---@param dim boolean|nil
 ---@return integer
 local function bufferType(bpp, dim)
     if bpp == Blitbuffer.TYPE_BB4 or bpp == Blitbuffer.TYPE_BB8 then return bpp end
+    if dim then return Blitbuffer.TYPE_BB8 end
     return bpp or Blitbuffer.TYPE_BBRGB32
 end
 
+--- 解码结果没有透明像素就算背景不透明。RGB32 以外的类型没有 alpha。
+---@param source BlitBuffer
+---@return boolean
+local function sourceOpaque(source)
+    if not source.getType or source:getType() ~= Blitbuffer.TYPE_BBRGB32 then return true end
+    local data = require("ffi").cast("uint8_t*", source.data)
+    local stride = tonumber(source.stride)
+    for y = 0, source:getHeight() - 1 do
+        local row = y * stride
+        for x = 0, source:getWidth() - 1 do
+            if data[row + x * 4 + 3] ~= 255 then return false end
+        end
+    end
+    return true
+end
+
 --- 同步解一张铺好的位图；失败返回 nil。只给异步队列和阅读页预热用，禁止进 paintTo。
---- dim：夜间时垫黑底并压暗，透明处保持黑底。阅读页也走这里。
+--- dim：夜间且背景不透明时压暗。阅读页也走这里；夜间写成灰度，排版引擎不会再反一次。
 ---@param path string
 ---@param w number
 ---@param h number
@@ -353,7 +365,7 @@ end
 ---@param opacity number
 ---@param dim boolean|nil
 ---@return table|nil
-local function decodeSurface(path, w, h, bpp, contain, opacity, dim, keepColors)
+local function decodeSurface(path, w, h, bpp, contain, opacity, dim)
     ---@type BlitBuffer|nil
     local bb
     local ok, err = pcall(function()
@@ -363,6 +375,7 @@ local function decodeSurface(path, w, h, bpp, contain, opacity, dim, keepColors)
         if not iw or not ih or iw <= 0 or ih <= 0 then
             error("cannot decode wallpaper: " .. tostring(path))
         end
+        local opaque = dim and sourceOpaque(source)
         local image = require("ui/widget/imagewidget"):new{
             image = source,
             image_disposable = true,
@@ -371,20 +384,15 @@ local function decodeSurface(path, w, h, bpp, contain, opacity, dim, keepColors)
             scale_factor = (contain and math.min or math.max)(w / iw, h / ih),
             alpha = true,
             -- 夜间反色由本模块决定。这里再反一次，白底会原样铺回屏幕。
-            -- 阅读页壁纸交给 crengine 原样显示，夜间不会再被反色，图本身不能先反，否则成了底片。
-            original_in_nightmode = keepColors == true,
+            original_in_nightmode = false,
         }
         bb = Blitbuffer.new(w, h, bufferType(bpp, dim)) --[[@as BlitBuffer]]
-        bb:fill(dim and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE)
+        bb:fill(Blitbuffer.COLOR_WHITE)
         image:paintTo(bb, 0, 0)
         image:free()
-        if not dim and opacity < 100 then bb:lightenRect(0, 0, w, h, 1 - opacity / 100) end
-        -- 夜间透明度同样生效：压向黑色，满不透明保留一半亮度；开方式曲线，低透明度不至于全黑
-        -- 阅读页的图垫在夜间正文下面，压得更暗，浅色字才读得清。
-        if dim then
-            local keep = (keepColors and 0.25 or 0.5) * (math.min(opacity, 100) / 100) ^ 0.35
-            bb:darkenRect(0, 0, w, h, 1 - keep)
-        end
+        if opacity < 100 then bb:lightenRect(0, 0, w, h, 1 - opacity / 100) end
+        -- 留大约两成：纯白落到 50 上下，线稿还在，白底不再刺眼。
+        if opaque then bb:darkenRect(0, 0, w, h, 0.8) end
     end)
     if not ok then
         if bb and bb.free then bb:free() end
@@ -405,7 +413,7 @@ local function surface(w, h, bpp, scope)
     if not path then return nil end
     local contain = M.contain(scope)
     local opacity = M.opacity(scope)
-    local dim = Night.on()
+    local dim = Screen.night_mode and true or false
     local key = table.concat({
         path, w, h, contain and "contain" or "cover", bufferType(bpp, dim), opacity,
         dim and "night" or "day",
@@ -419,7 +427,7 @@ local function surface(w, h, bpp, scope)
     UIManager:nextTick(require("ui.guard").wrap("wallpaper.decode", function()
         pending[key] = nil
         if queued_rev ~= revision then return end
-        if (Night.on()) ~= dim then return end
+        if (Screen.night_mode and true or false) ~= dim then return end
         if takeCached(key) then return end
         local bb = decodeSurface(path, w, h, bpp, contain, opacity, dim)
         if not bb then return end
@@ -471,9 +479,9 @@ function M.skipPageBg(scope)
     if not path then return false end
     local key = table.concat({
         path, w, h, M.contain(scope) and "contain" or "cover",
-        bufferType(screen_bb and screen_bb.getType and screen_bb:getType() or nil, Night.on()),
+        bufferType(screen_bb and screen_bb.getType and screen_bb:getType() or nil, Screen.night_mode),
         M.opacity(scope),
-        Night.on() and "night" or "day",
+        Screen.night_mode and "night" or "day",
     }, "|")
     for i = 1, #cached do
         if cached[i].key == key then return true end
@@ -716,25 +724,18 @@ function M.onReaderReady(plugin)
     local document = ui.document
     if not (document and document.setBackgroundImage and M.enabled("reader")) then
         M.restoreReaderPartial()
-        -- 开着书把它关掉 / 清掉图：已挂上的背景要摘掉，不然要等下次开书才消失
-        if document and document._moon_wallpaper_key then
-            document._moon_wallpaper_key = nil
-            document:setBackgroundImage(nil)
-            require("ui/uimanager"):setDirty(ui.dialog, "partial")
-        end
         return
     end
     local w, h = Screen:getWidth(), Screen:getHeight()
     local path = M.path("reader")
     if not path then
-        logger.warn("book wallpaper reader: no usable image", M.override("reader", "image"), M.image())
         M.restoreReaderPartial()
         return
     end
     local contain, opacity = M.contain("reader"), M.opacity("reader")
-    local dim = Night.on()
+    local dim = Screen.night_mode and true or false
     local key = table.concat({
-        path, w, h, contain and "contain" or "cover", opacity, dim and "night3" or "day",
+        path, w, h, contain and "contain" or "cover", opacity, dim and "night" or "day",
     }, "|")
     Paths.ensureCacheRoot()
     local file = Paths.cacheDir() .. "/wallpaper_reader.png"
@@ -751,17 +752,16 @@ function M.onReaderReady(plugin)
     require("ui/uimanager"):nextTick(require("ui.guard").wrap("wallpaper.reader", function()
         if queued_rev ~= revision then return end
         if ui.document ~= document then return end
-        if (Night.on()) ~= dim then return end
+        if (Screen.night_mode and true or false) ~= dim then return end
         local screen_bb = Screen.bb
         local bpp = screen_bb and screen_bb.getType and screen_bb:getType() or nil
-        local img = decodeSurface(path, w, h, bpp, contain, opacity, dim, true)
+        local img = decodeSurface(path, w, h, bpp, contain, opacity, dim)
         if not img then return end
         img:writePNG(file)
         img:free()
         reader_key = key
         document._moon_wallpaper_key = key
         document:setBackgroundImage(file)
-        logger.info("book wallpaper reader applied", path, w, h)
         M.ignoreReaderBackgroundStats(document)
         M.demoteReaderReagl()
         require("ui/uimanager"):setDirty(ui.dialog, "partial")

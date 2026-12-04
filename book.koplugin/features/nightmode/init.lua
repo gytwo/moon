@@ -327,10 +327,6 @@ local function alignColorBlits()
         local cache = {}
         local function wrapped(rgb, fn)
             return function(self, source, dest_x, dest_y, offs_x, offs_y, width, height, color)
-                -- 没有 C 贴图（Kindle 4 等）：Lua 路径自己按标志反色，蒙版标志被改就是反相字形。
-                if not Blitbuffer:getUseCBB() then
-                    return fn(self, source, dest_x, dest_y, offs_x, offs_y, width, height, color)
-                end
                 if source and source.setInverse and self.getInverse
                         and self:getInverse() ~= source:getInverse() then
                     source:setInverse(self:getInverse())
@@ -444,7 +440,6 @@ NightMode.alignDocumentBlit = alignDocumentBlit
 NightMode.alignImageBlits = alignImageBlits
 
 function NightMode.onCreate()
-    require("utils.night").install()
     alignImageBlits()
     alignColorBlits()
     alignDocumentBlit()
