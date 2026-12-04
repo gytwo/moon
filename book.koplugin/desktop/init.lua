@@ -278,7 +278,18 @@ local function applySource(self, source)
     syncTabs(self)
     local page = self:page(self.tab)
     notify(page, "activate", true)
-    self:updateView()
+    -- 页签没换：不走 updateView。换源会把页面的列表缓存清掉，这时重建内容层只能画出
+    -- 一版「加载中 / 空」，等查询回来再画一遍——屏幕上就是先黑一下再出来。
+    -- 底栏在换源时也不变。直接让页面重拉，数据到了它自己刷那一遍。
+    local tab_changed = self.tab ~= self._view_tab
+    self._view_tab = self.tab
+    if tab_changed then
+        self:updateView()
+    elseif type(page.fetch) == "function" then
+        page:fetch()
+    else
+        self:updateView("content")
+    end
 end
 
 --- 只广播给各页。
@@ -370,6 +381,9 @@ function Desktop:init()
         SwipeTopBar = Gesture.range("swipe", function() return 0 end, TopBar.height),
         TapBar = Gesture.range("tap", function() return Screen:getHeight() - Tabbar.height() end, Tabbar.height),
         Swipe = Gesture.range("swipe", TopBar.height, function() return self:contentHeight() end),
+        -- 内容区空白处长按：书 / 分组自己的长按会先被子控件吃掉，落到这里的才是空白处。
+        -- 选择模式下弹原生批量菜单（文件页签里新建文件夹、全选都在这）。
+        HoldContent = Gesture.range("hold", TopBar.height, function() return self:contentHeight() end),
     }
     -- 物理翻页键（Kindle / Kobo 侧键，安卓开启音量键翻页后也映射到这里）翻当前页签。
     -- 反转翻页键、横屏键位旋转由 KOReader 设备层处理，这里收到的已是最终方向。
@@ -595,6 +609,18 @@ function Desktop:onTapBar()
     return true
 end
 
+--- 内容区空白处长按：选择模式下弹 KOReader 原生的批量菜单。
+--- 书封面 / 分组自己的长按会先被子控件吃掉，能落到这里的就是空白处。
+---@return boolean
+function Desktop:onHoldContent()
+    local FM = require("apps/filemanager/filemanager")
+    local fm = FM and FM.instance
+    if not (fm and fm.selected_files and fm.onShowPlusMenu) then return false end
+    if self.tab ~= "library" then return false end
+    require("desktop.pages.library").showPlusMenu(self.library)
+    return true
+end
+
 --- 内容区高度（扣除顶栏 + 底栏）。
 ---@return number
 function Desktop:contentHeight()
@@ -728,6 +754,7 @@ function Desktop:switchTab(id)
     -- 换页签焦点回内容区第一项（跳过顶栏），不保留上个页签的下标。
     if changed then self._focus_idx = nil end
     self.tab = id
+    self._view_tab = id
     notify(self:page(id), "activate", changed)
     self:updateView()
 end
@@ -737,6 +764,7 @@ function Desktop:build()
     local started_at = Perf.now()
     self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
     self._shell = shellKey()
+    self._view_tab = self.tab
     syncTabs(self)
     local top = self.topbar:build(self.dimen.w)
     top.overlap_offset = { 0, 0 }
@@ -766,16 +794,20 @@ function Desktop:cellCapacity()
     return math.max(self._room, 0) + 1
 end
 
---- 刷新：外壳变了整壳重建全刷；否则换内容层和底栏层，只刷顶栏以下。
-function Desktop:updateView()
+--- 刷新：外壳变了整壳重建全刷；否则按 scope 决定重画哪一块。
+--- 墨水屏整块重画又慢又闪，能不刷顶栏 / 底栏就不刷。
+---@param scope "all"|"content"|"bar"|nil 缺省 all（换内容层 + 底栏层，刷顶栏以下）
+function Desktop:updateView(scope)
     if self.closed then return end
     local started_at = Perf.now()
+    local panel_only = scope == "content"
     if shellKey() ~= self._shell then
         self:build()
         if self.active then UIManager:setDirty(self, "ui") end
     else
         syncTabs(self)
-        setLayer(self, BAR, tabbar(self))
+        local want_bar = not panel_only
+        if want_bar then setLayer(self, BAR, tabbar(self)) end
         setLayer(self, CONTENT, content(self))
         self._focus_dirty = true
         -- 壁纸底座按页签取各界面的壁纸设置；换页后顶栏底下的壁纸也要跟着换
@@ -784,7 +816,13 @@ function Desktop:updateView()
         if rescoped then backdrop.scope = self.tab end
         if self.active then
             local top_h = rescoped and 0 or TopBar.height()
-            UIManager:setDirty(self, "ui", Geom:new{ x = 0, y = top_h, w = self.dimen.w, h = self.dimen.h - top_h })
+            local bottom_h = want_bar and 0 or Tabbar.height()
+            local h = self.dimen.h - top_h - bottom_h
+            if h > 0 then
+                UIManager:setDirty(self, "ui", Geom:new{ x = 0, y = top_h, w = self.dimen.w, h = h })
+            else
+                UIManager:setDirty(self, "ui")
+            end
         end
     end
     self:syncDoubleTap()
@@ -905,6 +943,19 @@ function Desktop.ensureFileManager()
     return FileManager.instance
 end
 
+--- 关掉月读桌面、交还给 FM 之前把 FM 的目录还原成书库。
+--- FM 平时停在 ko-empty（启动时为了不列整个书库而改的），关桌面后它就成了用户看到的界面，
+--- 不还原的话用户会落在空文件夹里，得手动退一级才回得到书库。
+function Desktop.releaseFileManager()
+    local FileManager = require("apps/filemanager/filemanager")
+    local fm = FileManager.instance
+    if not fm then return end
+    local lastdir = G_reader_settings:readSetting("lastdir")
+    if type(lastdir) ~= "string" or lastdir == "" then return end
+    if fm.file_chooser and fm.file_chooser.path == lastdir then return end
+    fm:showFiles(lastdir)
+end
+
 --- 在 FileManager / ReaderUI 上找月读实例。
 --- PluginLoader 用**目录名**挂模块（book.koplugin → ui.book）。目录叫错时 ui.book 是 nil，
 --- 写死 `.book` 就会 Desktop.open(nil) 崩——堆栈里那个怪插件名往往就是装错的目录名。
@@ -928,6 +979,30 @@ function Desktop.hostPlugin(ui, hint)
         end
     end
     return nil
+end
+
+--- KOReader 原生文件对话框（重命名、转格式、导出高亮等），需要文件管理器和本地文件。
+--- 与 detail.openMenu 的月读菜单是两套东西，手势动作里分别对应 native / menu。
+---@param desktop BookDesktop|nil
+---@param book Book
+function Desktop.nativeMenu(desktop, book)
+    local path = book and book.path
+    if not path or path == "" then
+        require("ui.themes.widgets.toast"):new{ text = _("本书没有本地文件") }:show()
+        return
+    end
+    local ui = desktop and desktop.plugin and desktop.plugin.ui
+    local fc = ui and ui.file_chooser
+    if not fc then
+        require("ui.themes.widgets.toast"):new{ text = _("KOReader 菜单仅在有文件管理器时可用") }:show()
+        return
+    end
+    fc:showFileDialog({
+        path = path,
+        is_file = true,
+        is_go_up = false,
+        text = book.title or book.stable_id,
+    })
 end
 
 --- FM 显示时按启动项自动开桌面，本进程只开一次；Reader 实例忽略。

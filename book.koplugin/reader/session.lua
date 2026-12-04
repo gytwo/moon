@@ -279,6 +279,45 @@ function Session.onReaderReady(plugin)
         return
     end
     span:lap("identity")
+    -- 本地书关联了微信读书书目：把书目挂到身份上，关书时借它上报时长 / 进度 / 标注。
+    if identity.source_id == "local" then
+        local Linked = require("features.reviews.linked")
+        local Registry = require("source.registry")
+        -- 一本书可能同时关联多个来源（微信 + 番茄）。上报只认开了开关的那条，
+        -- 不能拿第一条——顺序不保证，会挑到没开上报的那个源。
+        local candidates = {}
+        if identity.chapter_idx then
+            local only = Linked.getFor(identity)
+            if only then candidates[1] = only end
+        else
+            for _idx, item in ipairs(Linked.list(ui)) do candidates[#candidates + 1] = item end
+        end
+        local link, owner
+        for _idx, item in ipairs(candidates) do
+            -- 三个开关任意一个开着都算要上报；漏掉 hours 会让「只报时间」整条链不启动。
+            if item.source_id and item.book_id
+                    and (item.report_hours == true or item.report_progress == true
+                        or item.report_notes == true) then
+                link = item
+                owner = Registry.resolve(item.source_id)
+                if owner then break end
+            end
+        end
+        if owner and link.book_id then
+            identity.report_source = owner
+            identity.report_book_id = link.book_id
+            -- 开书这一刻的快照，只作日志 / 调试参考；真正判据由 reportSource 现读关联项，
+            -- 否则书里改了开关要重开书才生效。
+            local wechat = owner.id == "weread"
+            identity.report = {
+                hours = wechat and link.report_hours == true,
+                progress = wechat and link.report_progress == true,
+                notes = wechat and link.report_notes == true,
+            }
+        end
+        require("utils.log").info("book.report ready",
+            "picked", tostring(link and link.source_id))
+    end
     Session._snapshot = Snapshot.new(ui, identity)
     installEndOfBookHandler(plugin, ui)
     local chapter_mode = identity.chapter_idx ~= nil
@@ -337,28 +376,254 @@ local function syncReading(plugin, span)
     -- 进度要在时长之后推：微信开着的书时长先让给进度请求（坐标和时长同一条 /book/read），最后落地的才是本地位置。
     if source then source:onEvent("reading_stopped", { identity = identity }) end
     lap("event")
-    local waiting, progress_saved = 2, false
+    --- 两件事（进度存盘、计时结清）都完成后才推，避免拿半截快照去上报。
+    --- 以前靠 waiting 自减两次到期，任一路径没回调就永远推不了；改成两个标记各自置位。
+    local done_progress, done_stats = false, false
+    local pushed = false
+    -- 标注来源章节 HTML 的快照：关书流程里同步取好，异步那一步只读它。
+    -- 标注条目本身取自 notes 表（.sdr 的库内镜像，含删除墓碑），不在这里读 ui。
+    local local_notes_snapshot
+    --- 本地书把标注推给关联来源：逐章换算成来源的字符区间再上传。
+    --- 必须在进度那条之后跑：两者都要来源章节原文，先跑的那条会把它拉下来缓存住。
+    ---@param owner table 关联来源
+    ---@param ui table ReaderUI
+    ---@param id BookIdentity
+    local function reportLocalNotes(owner, ui, id)
+        -- 章节 HTML 必须现在同步取：这一步排在进度上报之后，异步回来时
+        -- ui.document 可能已经拆了。
+        if not local_notes_snapshot then
+            local htmls, doc = {}, ui and ui.document
+            local items = require("book.note.normalize").decode(
+                (require("book.note_db").get(id.source_id, id.stable_id, 0) or {}).payload
+            ) or {}
+            for _idx, item in ipairs(items) do
+                local pos0 = item.pos0
+                if type(pos0) == "string" then
+                    local frag = pos0:match("DocFragment%[(%d+)%]")
+                    if frag and not htmls[frag] and type(doc) == "table"
+                            and type(doc.getHTMLFromXPointer) == "function" then
+                        local ok, html = pcall(doc.getHTMLFromXPointer, doc,
+                            "/body/DocFragment[" .. frag .. "]", 0x0020)
+                        htmls[frag] = (ok and type(html) == "string" and html ~= "") and html or false
+                    end
+                end
+            end
+            local Linked = require("features.reviews.linked")
+            local link
+            for _idx, item in ipairs(Linked.list(ui)) do
+                if item.source_id == owner.id and item.book_id then link = item break end
+            end
+            local_notes_snapshot = { htmls = htmls, link = link }
+        end
+        local snap = local_notes_snapshot
+        if not snap.link then
+            require("utils.log").warn("book.reviews local notes no link", owner.id)
+            return
+        end
+        require("features.reviews.annotations_push").run{
+            owner = owner,
+            link = snap.link,
+            source_id = id.source_id,
+            stable_id = id.stable_id,
+            chapter_html = function(pos0)
+                local frag = tostring(pos0):match("DocFragment%[(%d+)%]")
+                return frag and snap.htmls[frag] or nil
+            end,
+            norm = require("features.reviews.linked").norm,
+            done = function(ok, pushed, err)
+                if not ok then
+                    require("utils.log").warn("book.reviews local notes failed", pushed, err)
+                else
+                    require("utils.log").info("book.reviews local notes reported", "count", pushed)
+                end
+            end,
+        }
+    end
+
+    --- 只报时间：时长 + 来源已有的坐标。
+    --- 不走 putProgressAsync —— 那条要先把本地位置换算成章节原文字符偏移，
+    --- 必然下载一次原文。这里让来源自己用本地缓存的坐标，没有就取它云端的，
+    --- 全程不下正文，是三种上报里代价最小的。
+    ---@param owner table 关联来源
+    ---@param ui table ReaderUI
+    ---@param id BookIdentity
+    ---@param on_done fun()|nil 上报结束（成功或失败）后调用，接着走标注那一步
+    local function reportLocalHoursOnly(owner, ui, id, on_done)
+        local Linked = require("features.reviews.linked")
+        local link
+        for _idx, item in ipairs(Linked.list(ui)) do
+            if item.source_id == owner.id and item.book_id then link = item break end
+        end
+        if not link then
+            require("utils.log").warn("book.progress local hours no link", owner.id)
+            if on_done then on_done() end
+            return
+        end
+        require("book.stats").pushLocalAsWechat(id.source_id, owner, link.book_id,
+            function(ok, result)
+                if not ok then
+                    require("utils.log").warn("book.progress local hours failed", result)
+                else
+                    require("utils.log").info("book.progress local hours reported",
+                        type(result) == "string" and result or "ok")
+                end
+                if on_done then on_done() end
+            end)
+    end
+
+    --- 本地整本书的进度直接发给关联来源：只报「读到第几章 + 章内百分比 + 全书百分比」。
+    --- 走源的 putProgressAsync：它优先读 pos.chapter_idx，不需要章节原文。
+    --- 绕开 syncProgressAsync，那条路是给章节会话按章原文算字符偏移的，
+    --- 本地书没有章节原文，硬走只会白拉一次章节包。
+    ---@param owner table 关联来源
+    ---@param ui table ReaderUI
+    ---@param id BookIdentity
+    ---@param on_done fun()|nil 上报结束（成功或失败）后调用，接着走标注那一步
+    local function reportLocalProgress(owner, ui, id, on_done)
+        if type(owner.putProgressAsync) ~= "function" then
+            if on_done then on_done() end
+            return
+        end
+        local Linked = require("features.reviews.linked")
+        local link
+        for _idx, item in ipairs(Linked.list(ui)) do
+            if item.source_id == owner.id and item.book_id then link = item break end
+        end
+        if not link then
+            require("utils.log").warn("book.progress local report no link", owner.id)
+            if on_done then on_done() end
+            return
+        end
+        -- 坐标从进度库读（关书前刚存下的那一行），不碰 ui：网络回调回来时 UI 早没了。
+        Linked.reportTargetAsync(id.source_id, id.stable_id, owner, link, function(target, err)
+            if not target then
+                require("utils.log").warn("book.progress local report skipped", err)
+                if on_done then on_done() end
+                return
+            end
+            -- 时长必须和坐标同一条请求发：来源服务端读到阅读时长才肯改位置。
+            -- 来源内部按 identity.stable_id 查 pendingHours，而时长行记的是本地书 id，
+            -- 所以先把这些行临时挂到关联书目的名下，请求结束后再改回来。
+            local restore = require("book.stats").rehomeHours(id.source_id, id.stable_id,
+                owner.id, link.book_id)
+            -- 临时身份：源 id / 书目换成关联的，章号用云端那一章的序号。
+            local remote = {
+                source_id = owner.id,
+                stable_id = link.book_id,
+                chapter_idx = target.idx,
+                source = owner,
+            }
+            owner:putProgressAsync(remote, {
+                fraction = target.book_fraction,
+                chapter_idx = target.idx,
+                chapter_fraction = target.chapter_fraction,
+            }, function(ok, push_err)
+                if restore then restore() end
+                if not ok then
+                    require("utils.log").warn("book.progress local report failed", push_err)
+                else
+                    require("utils.log").info("book.progress local reported",
+                        "chapter", target.idx, "book", target.book_fraction,
+                        "in_chapter", target.chapter_fraction)
+                end
+                if on_done then on_done() end
+            end)
+        end)
+    end
+    --- 本地书关联了段评来源、且开了对应上报时，用那个源替掉本地源。
+    --- 每次现读关联项：书里改开关是即时的，开书时算好的那份会过期。
+    ---@param field string report 表里的字段名（hours / progress / notes）
+    ---@return table|nil 目标源（开了且确有该方法才返回）
+    --- 本地书当前要拿去上报的来源；开关全关时返回 nil。
+    --- 不依赖开书快照：书里改开关是即时的，而开书时若三个开关都关着，
+    --- identity.report_source 压根没设过，后面点开也走不到这里。
+    ---@return table|nil owner
+    ---@return ReviewLink|nil link
+    local function reportTarget()
+        if not identity or identity.chapter_idx then return nil end
+        local Linked = require("features.reviews.linked")
+        local link
+        for _idx, item in ipairs(Linked.list(plugin.ui)) do
+            if item.source_id == "weread" and item.book_id
+                    and (item.report_hours == true or item.report_progress == true
+                        or item.report_notes == true) then
+                link = item
+                break
+            end
+        end
+        if not link then return nil end
+        local owner = identity.report_source
+        if not owner or owner.id ~= "weread" then
+            owner = require("source.registry").resolve("weread")
+        end
+        if not owner then return nil end
+        return owner, link
+    end
+
+    --- 本地书关联了段评来源、且开了对应上报时，用那个源替掉本地源。
+    --- 每次现读关联项：书里改开关是即时的，开书时算好的那份会过期。
+    ---@param field string report 表里的字段名（hours / progress / notes）
+    ---@return table|nil 目标源（开了且确有该方法才返回）
+    local function reportSource(field)
+        local owner, link = reportTarget()
+        if not owner then return nil end
+        -- 互斥兜底：两档都开着时以进度为准（进度那条也带时长，不会丢）。
+        if field == "hours" and link.report_progress == true then return nil end
+        local on = field == "hours" and link.report_hours
+            or field == "progress" and link.report_progress
+            or field == "notes" and link.report_notes
+        return on == true and owner or nil
+    end
     local function pushProgress()
-        waiting = waiting - 1
-        if waiting > 0 or not progress_saved or not source.syncProgressAsync then return end
+        if pushed then return end
+        if not (done_progress and done_stats) then return end
+        pushed = true
+        if not progress_saved then return end
+        -- 本地整本书关联了来源：按用户开的那一档上报。
+        --   只报时间   → 时长 + 来源已有的坐标，不去下章节原文（风险最小）
+        --   时间和进度 → 时长 + 本地真实位置，要下原文才能换算字符偏移
+        -- 标注排在其后：两条都要来源章节原文，先跑的这条会把它拉下来缓存住。
+        local notes = reportSource("notes")
+        local hours = reportSource("hours")
+        local report = reportSource("progress")
+        local function thenNotes()
+            if notes then reportLocalNotes(notes, plugin.ui, identity) end
+        end
+        if hours then
+            reportLocalHoursOnly(hours, plugin.ui, identity, thenNotes)
+            return
+        end
+        if report then
+            reportLocalProgress(report, plugin.ui, identity, thenNotes)
+            return
+        end
+        -- 本地书只有标注那档开着：档位分支都进不来，直接走标注。
+        if notes then
+            thenNotes()
+            return
+        end
+        -- 源书：走它自己的进度同步。
+        local target = source
+        if not (target and target.syncProgressAsync) then return end
         if not require("book.progress").canPush(identity) then return end
         -- 关书只负责把本地新版本推上去。立即回拉可能读到微信尚未收敛的
         -- 旧值，再把刚上传的进度覆盖掉；远端拉取统一留给下次 ReaderReady。
-        source:syncProgressAsync({
+        target:syncProgressAsync({
             identity = identity,
             dirty_only = true,
         }, function() end)
     end
     if source and identity then
         require("reader.session.progress").save(Session._snapshot, function(ok)
-            progress_saved = ok
+            progress_saved, done_progress = ok, true
             pushProgress()
         end)
         lap("progress")
         require("reader.session.note").save(plugin.ui, identity, nil, function(ok)
-            if ok and source.syncNotesAsync then
+            local target = ok and (reportSource("notes") or source)
+            if target and target.syncNotesAsync then
                 -- 关书只推脏注解；完整 pull 留给下次 ReaderReady，避免未收敛远端盖本地。
-                source:syncNotesAsync({
+                target:syncNotesAsync({
                     identity = identity,
                     dirty_only = true,
                 }, function() end)
@@ -367,13 +632,22 @@ local function syncReading(plugin, span)
         lap("notes")
     end
     require("reader.session.stats").stop(function()
+        -- 计时结清后统一收口。本地书按用户开的那一档上报（见 pushProgress）；
+        -- 源书走原有的 stats 同步。
+        done_stats = true
+        -- 本地书只要开了任意一档（含只开标注）都由 pushProgress 分流。
+        -- 这里现读开关：书里刚点开的那一档也要在本次关书就生效。
+        if reportTarget() then
+            pushProgress()
+            return
+        end
         if source and source.syncStatsAsync then
             source:syncStatsAsync({ dirty_only = true }, function()
                 if identity then pushProgress() end
             end)
-        elseif source and identity then
-            pushProgress()
+            return
         end
+        pushProgress()
     end)
     lap("stats")
 end

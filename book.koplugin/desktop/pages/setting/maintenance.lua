@@ -27,12 +27,16 @@ function Maintenance:refreshDiagRow(desktop)
     end
 end
 
---- 造「关闭桌面」设置行的构造器。
+--- 造「关闭桌面」设置行的构造器。关桌面后底下露出的是 FM，先把它的目录还原成书库。
 ---@param desktop table 桌面实例
 ---@return fun(iw: number): table
 function Maintenance:closeRow(desktop)
     return function(iw)
-        return Row.widget({ width = iw, chevron = false, kind = "action", icon = "close", title = _("关闭桌面"), callback = function() desktop:onClose() end })
+        return Row.widget({ width = iw, chevron = false, kind = "action", icon = "close", title = _("关闭桌面"),
+            callback = function()
+                require("desktop").releaseFileManager()
+                desktop:onClose()
+            end })
     end
 end
 

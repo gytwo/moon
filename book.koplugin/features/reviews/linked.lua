@@ -36,11 +36,15 @@ local RETRY = 60
 local IDLE = 0.3
 --- 往后预扫几页：findText 从当前页往后只搜两页高。
 local AHEAD = 2
+--- 章名模糊匹配的最低字频重合度：再低就是两本书的章名了。
+local TITLE_THRESHOLD = 0.70
 
 ---@class ReviewLink
----@field book_id string 微信读书 bookId
+---@field source_id string 关联的是哪个来源
+---@field book_id string 该来源里的书目 id
 ---@field title string|nil
 ---@field author string|nil
+---@field chapter_map table<string, string>|nil 本地章（归一化章名）→ 该来源的章 uid，自动或手动确定的映射
 
 --- 一条段评热点：identity 是该句所属的微信章身份（点按开段评用）。
 ---@class ReviewEntry
@@ -64,17 +68,52 @@ local AHEAD = 2
 ---@field job { job: { cancel: fun() }, page: integer }|nil 在飞的扫页子进程
 ---@field logged table<WechatReviewHotspot, boolean> 已记过「对不上」日志的原句
 
+-- 关联记录的形状：{ source_id, book_id, title?, chapter_map? }。旧版本和异常写入路径会在同一个
+-- 键上留下 true、空表、字符串之类结构不对的残留；布尔和数字不能取字段，透到下游会直接抛错。
+local function valid(link)
+    return type(link) == "table"
+        and type(link.source_id) == "string" and link.source_id ~= ""
+        and type(link.book_id) == "string" and link.book_id ~= ""
+end
+Linked.valid = valid
+
+-- 一本书可以同时关联多个来源（比如句子式的微信 + 段落式的番茄）：两个源的标记样式不同
+-- （气泡 / 划线），画在同一页上互不遮挡，页内标记层的互斥还会处理同类源重叠的情况。
+-- 存量数据是单条记录，读到就包成一条的列表，写回去时统一用列表。
+---@param ui table ReaderUI
+---@return ReviewLink[]
+function Linked.list(ui)
+    if not (ui and ui.doc_settings) then return {} end
+    local stored = ui.doc_settings:readSetting(KEY)
+    if stored == nil then return {} end
+    if valid(stored) then return { stored } end
+    if type(stored) == "table" and #stored > 0 then
+        local out = {}
+        for _idx, link in ipairs(stored) do
+            if valid(link) then out[#out + 1] = link end
+        end
+        if #out > 0 then return out end
+    end
+    -- 没法用的残留，顺手删掉，免得每次重绘都再判一遍。
+    require("utils.log").warn("book.reviews drop stale link", type(stored))
+    ui.doc_settings:delSetting(KEY)
+    return {}
+end
+
+--- 第一个关联（旧调用方只要单条时用）。
 ---@param ui table ReaderUI
 ---@return ReviewLink|nil
 function Linked.get(ui)
-    return ui.doc_settings and ui.doc_settings:readSetting(KEY)
+    return Linked.list(ui)[1]
 end
 
 ---@param ui table ReaderUI
----@param link ReviewLink|nil nil = 解除关联
-function Linked.set(ui, link)
-    if link then
-        ui.doc_settings:saveSetting(KEY, link)
+---@param links ReviewLink[]|nil nil 或空表 = 解除全部关联
+function Linked.set(ui, links)
+    if not (ui and ui.doc_settings) then return end
+    if type(links) == "table" and valid(links) then links = { links } end
+    if type(links) == "table" and #links > 0 then
+        ui.doc_settings:saveSetting(KEY, links)
     else
         ui.doc_settings:delSetting(KEY)
     end
@@ -175,6 +214,7 @@ local function norm(title)
     rest = rest:gsub("^[章回节]", "")
     return tostring(tonumber(num)) .. rest
 end
+Linked.norm = norm
 
 --- 第 page 页所在的本地目录标题：每一层取页码不超过 page 的最后一项（章、节各一个）。
 ---@param toc table[] document:getToc()（带 page、depth）
@@ -232,6 +272,53 @@ local function startsWith(a, b)
     return #a > #b and a:sub(1, #b) == b and not (b:match("%d$") and a:sub(#b + 1, #b + 1):match("%d"))
 end
 
+--- 两串归一化后的字频重合度 0..1：容忍两边章号不同、尾部多了「（1）」这类标记，
+--- 只要主体文字基本一致就算同一个章。本地「39催尿的癞蛤蟆粉1」对云端「2催尿的癞蛤蟆粉」
+--- 得分 7/10，够过阈值；纯靠标题全等/前缀则一个也对不上。
+---@param a string
+---@param b string
+---@return number
+local function overlapScore(a, b)
+    a, b = norm(a), norm(b)
+    if a == "" or b == "" then return 0 end
+    local ca, cb, na, nb = {}, {}, 0, 0
+    for ch in a:gmatch(require("utils.text").UTF8_CHAR) do
+        ca[ch] = (ca[ch] or 0) + 1
+        na = na + 1
+    end
+    for ch in b:gmatch(require("utils.text").UTF8_CHAR) do
+        cb[ch] = (cb[ch] or 0) + 1
+        nb = nb + 1
+    end
+    local common = 0
+    for ch, n in pairs(ca) do
+        local other = cb[ch] or 0
+        common = common + (n < other and n or other)
+    end
+    return common / math.max(na, nb)
+end
+
+--- 模糊匹配：分数最高且过阈值的那一章（同分不取，避免多卷同号时瞎猜）。
+---@param chapters BookChapter[]
+---@param title string 本地章名
+---@return BookChapter|nil
+function Linked.bySimilarity(chapters, title)
+    local best, best_score, tie = nil, nil, false
+    for _idx, chapter in ipairs(chapters) do
+        for _name_idx, name in ipairs(names(chapter)) do
+            local score = overlapScore(title, name)
+            if score >= TITLE_THRESHOLD then
+                if not best_score or score > best_score + 1e-6 then
+                    best, best_score, tie = chapter, score, false
+                elseif math.abs(score - best_score) <= 1e-6 then
+                    tie = true
+                end
+            end
+        end
+    end
+    return tie and nil or best
+end
+
 --- 本地标题 → 微信章：先比全等，没有再比前缀（一方是另一方开头），只认唯一命中。
 ---@param chapters BookChapter[] 微信目录
 ---@param titles string[]
@@ -268,6 +355,17 @@ function Linked.candidates(chapters, titles, at, limit)
     for _idx, chapter in ipairs(Linked.byTitle(chapters, titles)) do
         seen[chapter] = true
         out[#out + 1] = chapter
+    end
+    -- 标题全等/前缀都对不上时（章号错位、多卷同号等），再按章名模糊匹配。
+    -- 模糊命中也不进 seen 之外的特殊处理：它只是又一种「可能对上的章」。
+    if #out == 0 then
+        for _idx, title in ipairs(titles) do
+            local similar = Linked.bySimilarity(chapters, title)
+            if similar and not seen[similar] then
+                seen[similar] = true
+                out[#out + 1] = similar
+            end
+        end
     end
     local total = 0
     for _idx, chapter in ipairs(chapters) do total = total + (chapter.words or 0) end
@@ -319,29 +417,41 @@ local function scan(ui, entries, cache, p)
     local prev, cur = pageText(ui, p - 1, page, count), pageText(ui, p, page, count)
     local raw = prev .. cur .. pageText(ui, p + 1, page, count)
     local cur0, cur1 = #prev + 1, #prev + #cur
-    local text, from, to = squash(raw)
+    local squashed, from, to = squash(raw)
     local result = { found = {}, why = {} }
     for i, entry in ipairs(entries) do
         local spot = entry.spot
-        local needle = squash(spot.text)
-        local s, e = nil, nil
-        if not cache.pos[spot] and #needle >= MIN_BYTES then s, e = text:find(needle, 1, true) end
-        if s and from[s] <= cur1 and to[e] >= cur0 then
-            if text:find(needle, s + 1, true) then
-                result.why[i] = "ambiguous"
+        if not cache.pos[spot] then
+            -- 段落级热点（带条数气泡，如番茄）在源侧补的是整段原文，不是评论划的那一句。
+            -- 走原文直查：squash 会剔掉标点，pos1 停在末字，气泡就压在句号上；
+            -- 原文查找让 pos1 自然落在段末标点之后。句子级热点（微信）仍走 squash。
+            local needle, haystack, origin
+            if spot.badge then
+                needle, haystack, origin = spot.text, raw, nil
             else
-                for _match_idx, match in ipairs(document:findText(raw:sub(from[s], to[e]), 0, 0, false, nil, false, 10) or {}) do
-                    if document:getPageFromXPointer(match.start) <= p and document:getPageFromXPointer(match["end"]) >= p then
-                        result.found[i] = { match.start, match["end"] }
-                        break
-                    end
-                end
-                if not result.found[i] then result.why[i] = "findText miss" end
+                needle, haystack, origin = squash(spot.text), squashed, from
             end
-        elseif not s and not cache.pos[spot] and #needle >= MIN_BYTES then
-            -- 开头对上、整句对不上：两版文字有出入（错字、增删），记下好比对。
-            local hs = text:find(needle:sub(1, MIN_BYTES), 1, true)
-            if hs and from[hs] <= cur1 then result.why[i] = "differs" end
+            local s, e = nil, nil
+            if #needle >= MIN_BYTES then s, e = haystack:find(needle, 1, true) end
+            local s0 = s and (origin and origin[s] or s)
+            local e0 = e and (origin and to[e] or e)
+            if s and s0 <= cur1 and e0 >= cur0 then
+                if haystack:find(needle, e + 1, true) then
+                    result.why[i] = "ambiguous"
+                else
+                    for _match_idx, match in ipairs(document:findText(raw:sub(s0, e0), 0, 0, false, nil, false, 10) or {}) do
+                        if document:getPageFromXPointer(match.start) <= p and document:getPageFromXPointer(match["end"]) >= p then
+                            result.found[i] = { match.start, match["end"] }
+                            break
+                        end
+                    end
+                    if not result.found[i] then result.why[i] = "findText miss" end
+                end
+            elseif not s and #needle >= MIN_BYTES then
+                -- 开头对上、整句对不上：两版文字有出入（错字、增删），记下好比对。
+                local hs = haystack:find(needle:sub(1, MIN_BYTES), 1, true)
+                if hs and (origin and from[hs] or hs) <= cur1 then result.why[i] = "differs" end
+            end
         end
     end
     return result
@@ -369,7 +479,10 @@ local function apply(entries, cache, p, hash, result)
         local spot = entries[tonumber(key)].spot
         if not cache.logged[spot] then
             cache.logged[spot] = true
-            logger.info("book.reviews unmatched", why, "page", p, "quote", spot.text)
+            -- 本地有、云端无：不记日志。
+            if why ~= "differs" then
+                logger.info("book.reviews unmatched", why, "page", p, "quote", spot.text)
+            end
         end
     end
     -- 失败也记已扫：否则每次重绘都再开一个必败的子进程。
@@ -467,50 +580,218 @@ function Linked.place(ui, entries, cache, redraw)
             for _box_idx, box in ipairs(document:getScreenBoxesFromPositions(pos[1], pos[2], true) or {}) do
                 if PageMarks.intersects(box, width, height) then boxes[#boxes + 1] = box end
             end
-            if #boxes > 0 then out[#out + 1] = { entry = entry, boxes = boxes } end
+            if #boxes > 0 then
+                -- 定位结果原本只在 cache.pos 里，长按存笔记（sheet:located）读的是 spot 上的
+                -- pos0/pos1，不写回就会提示「这句原文没法定位」。xpointer 与排版无关，写回是安全的。
+                entry.spot.pos0, entry.spot.pos1 = pos[1], pos[2]
+                out[#out + 1] = { entry = entry, boxes = boxes }
+            end
         end
     end
     if not cache.job then Linked.scheduleScan(ui, entries, cache, page, redraw) end
     return out
 end
 
---- 当前页附近微信章的热点；还没拉的发起后台拉取（拉到后 redraw），失败的过 RETRY 秒再试。
+--- 本地章名（归一化）→ 该来源的章。先查 chapter_map（自动或手动确定的映射），
+--- 没有就按章名模糊匹配，成功后写回 chapter_map，之后翻页直接命中。
+---@param link ReviewLink
+---@param remote_toc BookChapter[]
+---@param local_title string
+---@return BookChapter|nil
+local function chapterOf(link, remote_toc, local_title)
+    local title_key = norm(local_title)
+    if title_key == "" then return nil end
+    local map = link.chapter_map
+    local mapped = map and map[title_key]
+    if mapped then
+        for _idx, chapter in ipairs(remote_toc) do
+            if tostring(chapter.uid or "") == mapped then return chapter end
+        end
+    end
+    local best = Linked.bySimilarity(remote_toc, local_title)
+    if best then
+        link.chapter_map = link.chapter_map or {}
+        link.chapter_map[title_key] = tostring(best.uid or "")
+        require("utils.settings").save("features.reviews", require("utils.settings").get("features.reviews"))
+    end
+    return best
+end
+
+--- 自己的划线（含私密）并进同一批标记。
+--- 云端 bookmarklist 一次就能拿到整本的划线，比按章拉段评省事；这里只挑出与
+--- 当前这批来源章对得上的，转成和热点同样的 spot 结构交给上层定位。
 ---@param ui table
 ---@param source ParagraphReviewSource
----@param book_id string
+---@param link ReviewLink
+---@param chapter BookChapter
+---@param identity BookIdentity 来源侧身份（chapter_idx = chapter.idx）
+---@param key string
+---@param cache ReviewLinkCache
+---@param entries ReviewEntry[]
+---@param redraw fun()
+---@param hotspots WechatReviewHotspot[]|nil 本章的段评热点，用来记下同句的段评条数
+function Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, entries, redraw, hotspots)
+    if link.pull_own_notes ~= true then return end
+    -- 扩展源没装或建不出来时 source 是 nil：这一项就是没有数据，不是错误。
+    if type(source) ~= "table" or type(source.pullNotesAsync) ~= "function" then return end
+    cache.own_notes = cache.own_notes or {}
+    cache.own_loading = cache.own_loading or {}
+    -- 同句的段评条数每次现算：段评是异步拉的，笔记缓存时它可能还没到，
+    -- 把当时的 0 固化下来，之后再有点评也不会续拉。
+    local total_by_range = {}
+    for _spot_idx, spot in ipairs(hotspots or {}) do
+        if spot.range then total_by_range[spot.range] = spot.total or 0 end
+    end
+    local notes = cache.own_notes[key]
+    if notes then
+        for _idx, spot in ipairs(notes) do
+            spot.total = total_by_range[spot.range] or 0
+            entries[#entries + 1] = { identity = identity, spot = spot }
+        end
+        return
+    end
+    local loading = cache.own_loading[key]
+    if loading and not (type(loading) == "number" and os.time() - loading >= RETRY) then return end
+    local done = false
+    -- 拉整本：一次请求换全部划线，再挑本章的。
+    local job = source:pullNotesAsync({ source_id = source.id, stable_id = link.book_id, source = source },
+        function(annotations, err)
+            done = true
+            if not annotations then
+                logger.warn("book.reviews own notes failed", err)
+                cache.own_loading[key] = os.time()
+                return
+            end
+            cache.own_loading[key] = nil
+            -- toAnnotations 已把云端章 uid 换成来源目录里的章号（Toc.index），
+            -- 和 chapter.idx 同一套编号，直接比即可。
+            -- total 不在这里定死：段评可能还没拉回来，交给下次进 appendOwnNotes 时现算。
+            local list = {}
+            for _idx, ann in ipairs(annotations) do
+                local range, text = ann.wr_range, ann.text
+                if type(range) == "string" and range ~= ""
+                        and type(text) == "string" and text ~= ""
+                        and tonumber(ann.chapter_idx) == chapter.idx then
+                    list[#list + 1] = {
+                        range = range,
+                        text = text,
+                        total = 0,
+                        own = true,
+                        note = ann.note,
+                        datetime = ann.datetime,
+                    }
+                end
+            end
+            cache.own_notes[key] = list
+            logger.info("book.reviews own notes", chapter.idx, chapter.title, "count", #list)
+            redraw()
+        end)
+    if not done then cache.own_loading[key] = job end
+end
+
+--- 当前页附近该来源章的热点；还没拉的发起后台拉取（拉到后 redraw），失败的过 RETRY 秒再试。
+---@param ui table
+---@param source ParagraphReviewSource
+---@param link ReviewLink
 ---@param toc BookChapter[]
 ---@param cache ReviewLinkCache
 ---@param redraw fun()
 ---@return ReviewEntry[]
-function Linked.entries(ui, source, book_id, toc, cache, redraw)
+function Linked.entries(ui, source, link, toc, cache, redraw)
     local document = ui.document
+    local book_id = link.book_id
     local page = PageMarks.currentPage(ui)
     local at = (page - 1) / document:getPageCount()
+    local titles = Linked.titlesAt(document:getToc() or {}, page)
+    -- 先看 chapter_map 有没有当前页这一章：自动或手动确定的映射最准，命中就不再多拉别的章。
+    local picked
+    for i = #titles, 1, -1 do
+        local chapter = chapterOf(link, toc, titles[i])
+        if chapter then picked = chapter break end
+    end
+    local chapters = picked and { picked } or Linked.candidates(toc, titles, at)
+    if not picked and #chapters > 0 then
+        -- 标题匹配整体失败（上面候选全来自位置比例）时，说明这一章没配上：
+        -- 弹云端目录让用户手动选，选完重画。每章只弹一次，别翻页时反复弹。
+        local any_mapped = false
+        for i = #titles, 1, -1 do
+            if link.chapter_map and link.chapter_map[norm(titles[i])] then any_mapped = true break end
+        end
+        if not any_mapped and not cache.picker_shown then
+            cache.picker_shown = true
+            Linked.pickChapter(ui, link, toc, redraw)
+        end
+    end
     local entries = {}
-    for _idx, chapter in ipairs(Linked.candidates(toc, Linked.titlesAt(document:getToc() or {}, page), at)) do
+    for _idx, chapter in ipairs(chapters) do
         local identity = { source_id = source.id, stable_id = book_id, chapter_idx = chapter.idx, source = source }
         local key = book_id .. "\0" .. tostring(chapter.uid)
-        local hotspots, loading = cache.hotspots[key], cache.loading[key]
+        -- 两个数据源各有自己的开关：拉取段评（他人，公开）、拉取笔记（含私密）。
+        -- 各自缺席就整块不拉，用户可以只看其中一边。
+        local hotspots
+        if link.pull_reviews == true then
+            hotspots = cache.hotspots[key]
+            local loading = cache.loading[key]
+            if not hotspots and (not loading or (type(loading) == "number" and os.time() - loading >= RETRY)) then
+                local done = false
+                local job = source:paragraphHotspotsAsync(identity, function(fetched, err)
+                    done = true
+                    if not fetched then
+                        logger.warn("book.reviews chapter failed", chapter.idx, err)
+                        cache.loading[key] = os.time()
+                        return
+                    end
+                    cache.loading[key] = nil
+                    cache.hotspots[key] = fetched
+                    logger.info("book.reviews chapter", chapter.idx, chapter.title, "hotspots", #fetched)
+                    redraw()
+                end)
+                if not done then cache.loading[key] = job end
+            end
+        end
+        -- 自己的笔记排在段评前面：绘制先到先占位，同一句两样都有时点按落在笔记上，
+        -- 弹窗里再把自己的想法摆第一行、段评接在后面。
+        Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, entries, redraw, hotspots)
         if hotspots then
-            for _spot_idx, spot in ipairs(hotspots) do entries[#entries + 1] = { identity = identity, spot = spot } end
-        elseif not loading or (type(loading) == "number" and os.time() - loading >= RETRY) then
-            local done = false
-            local job = source:paragraphHotspotsAsync(identity, function(fetched, err)
-                done = true
-                if not fetched then
-                    logger.warn("book.reviews chapter failed", chapter.idx, err)
-                    cache.loading[key] = os.time()
-                    return
-                end
-                cache.loading[key] = nil
-                cache.hotspots[key] = fetched
-                logger.info("book.reviews chapter", chapter.idx, chapter.title, "hotspots", #fetched)
-                redraw()
-            end)
-            if not done then cache.loading[key] = job end
+            for _spot_idx, spot in ipairs(hotspots) do
+                entries[#entries + 1] = { identity = identity, spot = spot }
+            end
         end
     end
     return entries
+end
+
+--- 手动把某个本地章绑到来源里的某一章（v0.7.3 的做法：自动对不上时弹云端目录让用户选）。
+---@param ui table ReaderUI
+---@param link ReviewLink
+---@param remote_toc BookChapter[]
+---@param on_done fun()
+function Linked.pickChapter(ui, link, remote_toc, on_done)
+    local List = require("ui/themes/widgets/list")
+    local T = require("ffi/util").template
+    local page = PageMarks.currentPage(ui)
+    local titles = Linked.titlesAt(ui.document:getToc() or {}, page)
+    local local_title = titles[#titles] or ""
+    local items = {}
+    for i, chapter in ipairs(remote_toc) do
+        items[#items + 1] = {
+            text = string.format("%d. %s", i, chapter.title or ""),
+            callback = function()
+                if local_title ~= "" then
+                    link.chapter_map = link.chapter_map or {}
+                    link.chapter_map[norm(local_title)] = tostring(chapter.uid or "")
+                    require("utils.settings").save("features.reviews", require("utils.settings").get("features.reviews"))
+                end
+                if on_done then on_done() end
+            end,
+        }
+    end
+    if #items == 0 then return end
+    List:new{
+        title = local_title ~= "" and T(_("选择「%1」对应的章节"), local_title) or _("选择对应的章节"),
+        items = items,
+        item_per_page = 15,
+    }:show()
 end
 
 --- 关联的微信目录；旧格式目录没有章节字数，强制重拉一次。
@@ -533,23 +814,83 @@ function Linked.tocAsync(source, book_id, cb)
     end }
 end
 
---- 关联书的段评目标：键只认书目；fetch 拉微信目录，place 按当前页拉章、找句、取框。
+--- 单个来源的段评目标：键只认来源与书目；fetch 拉该来源目录，place 按当前页拉章、找句、取框。
+---@param ui table ReaderUI
+---@param link ReviewLink
+---@param source ParagraphReviewSource
+---@param cache ReviewLinkCache
+---@param redraw fun()
+---@return table
+local function linkTarget(ui, link, source, cache, redraw)
+    return {
+        key = "link\0" .. tostring(link.source_id) .. "\0" .. link.book_id,
+        fetch = function(cb) return Linked.tocAsync(source, link.book_id, cb) end,
+        place = function(toc)
+            return Linked.place(ui, Linked.entries(ui, source, link, toc, cache, redraw), cache, redraw)
+        end,
+    }
+end
+
+--- 关联书的段评目标。一本书可以同时关联多个来源：各自按自己的开关拉取，
+--- 并行取目录、合并定位结果，页内按各自的样式画（有 badge 的走气泡，没有的走划线）。
 ---@param ui table ReaderUI
 ---@param cache ReviewLinkCache
 ---@param redraw fun() 某章热点到了，重画
----@return { key: string, fetch: fun(cb: fun(toc: BookChapter[]|nil, err: string|nil)): { cancel: fun() }, place: fun(toc: BookChapter[]): ReviewPlacement[] }|nil
+---@return { key: string, fetch: fun(cb: fun(tocs: table[]|nil, err: string|nil)): { cancel: fun() }, place: fun(tocs: table[]): ReviewPlacement[] }|nil
 function Linked.target(ui, cache, redraw)
-    local link = Linked.get(ui)
-    if not (link and Linked.supported(ui.document)) then return nil end
+    if not Linked.supported(ui.document) then return nil end
     local Lender = require("features.reviews.lender")
-    local lender_id = Lender.idOf(link)
-    local source = Lender.get(lender_id)
-    if not (source and source:configured() and source:paragraphReviewsEnabled()) then return nil end
+    local targets = {}
+    for _idx, link in ipairs(Linked.list(ui)) do
+        local source = Lender.get(link.source_id) --[[@as ParagraphReviewSource|nil]]
+        -- 两个数据源各有自己的开关，任一开着就要建 target：
+        --   拉取段评      走来源全局的「显示段评」，再由这本书自己的开关放行；
+        --   拉取我的划线  与「显示段评」无关 —— 那是自己的数据，不是别人的评论。
+        local want_reviews = link.pull_reviews == true and source ~= nil
+            and source:configured() and source:paragraphReviewsEnabled()
+        local want_own = link.pull_own_notes == true and source ~= nil
+            and source:configured() and type(source.pullNotesAsync) == "function"
+        if want_reviews or want_own then
+            targets[#targets + 1] = linkTarget(ui, link, source, cache, redraw)
+        end
+    end
+    if #targets == 0 then return nil end
+    if #targets == 1 then return targets[1] end
+    local keys = {}
+    for i, t in ipairs(targets) do keys[i] = t.key end
     return {
-        key = "link\0" .. tostring(lender_id) .. "\0" .. link.book_id,
-        fetch = function(cb) return Linked.tocAsync(source, link.book_id, cb) end,
-        place = function(toc)
-            return Linked.place(ui, Linked.entries(ui, source, link.book_id, toc, cache, redraw), cache, redraw)
+        key = table.concat(keys, "\0"),
+        fetch = function(cb)
+            -- 并行拉各源的目录：任一失败只丢它自己，其余照常定位，别让一个源拖垮全部。
+            local results, pending = {}, #targets
+            local jobs, cancelled, failed = {}, false, false
+            for i, t in ipairs(targets) do
+                local function settle(data)
+                    if cancelled then return end
+                    pending = pending - 1
+                    if data then results[i] = data else failed = true end
+                    if pending == 0 then
+                        if #results == 0 then cb(nil) else cb(results) end
+                    end
+                end
+                local job = t.fetch(settle)
+                if job then jobs[i] = job end
+            end
+            return { cancel = function()
+                cancelled = true
+                for _idx, job in pairs(jobs) do job.cancel() end
+            end }
+        end,
+        place = function(tocs)
+            if type(tocs) ~= "table" then return {} end
+            local out = {}
+            for i, t in ipairs(targets) do
+                local toc = tocs[i]
+                if type(toc) == "table" then
+                    for _idx, placement in ipairs(t.place(toc)) do out[#out + 1] = placement end
+                end
+            end
+            return out
         end,
     }
 end
@@ -565,8 +906,18 @@ end
 ---@return ReviewLink|nil
 function Linked.getFor(identity)
     if not (identity and identity.stable_id) then return nil end
-    local links = require("utils.settings").get("features.reviews").chapter_links or {}
-    return links[linkKey(identity)]
+    local MoonSettings = require("utils.settings")
+    local data = MoonSettings.get("features.reviews")
+    local links = data.chapter_links or {}
+    local key = linkKey(identity)
+    local link = links[key]
+    if link == nil then return nil end
+    if valid(link) then return link end
+    -- 这张表所有章会话共用：只丢掉这一项再落盘，别的书不受牵连。
+    require("utils.log").warn("book.reviews drop stale chapter link", type(link))
+    links[key] = nil
+    MoonSettings.save("features.reviews", data)
+    return nil
 end
 
 ---@param identity BookIdentity
@@ -641,6 +992,47 @@ function Linked.chapterHotspotsAsync(source, identity, link, cb)
     end)
     if own_job then jobs[#jobs + 1] = own_job end
     return { cancel = cancel }
+end
+
+--- 本地整本书当前读到的来源章节，用于把进度 / 标注上报到关联书。
+--- 坐标一律取进度库里关书前刚存下的那一行（和章节会话一样只读库），
+--- 不去读 ui：关书后 UI 已经拆了，网络回调里再读必然拿不到。
+--- 章映射与段评共用 chapter_map：命中直接用，没命中按章名模糊配一次并写回。
+---@param source_id string 本地书的来源 id
+---@param stable_id string 本地书 id
+---@param source ParagraphReviewSource
+---@param link ReviewLink
+---@param cb fun(target: { idx: integer, uid: string, title: string|nil, book_fraction: number, chapter_fraction: number }|nil, err: string|nil)
+---@param opts { ask: boolean|nil }|nil ask=false 时不弹选择框（关书路径上弹不出来）
+---@return { cancel: fun() }|nil
+function Linked.reportTargetAsync(source_id, stable_id, source, link, cb, opts)
+    local row = require("book.progress_db").get(source_id, stable_id)
+    if not row then cb(nil, "no progress"); return nil end
+    local title = row.chapter_title
+    if not title or title == "" then cb(nil, "no chapter title"); return nil end
+    local titles = { title }
+
+    local function deliver(toc)
+        local picked = chapterOf(link, toc, titles[1])
+        if not picked then return false end
+        cb{
+            idx = picked.idx,
+            uid = tostring(picked.uid or ""),
+            title = picked.title,
+            book_fraction = row.fraction or 0,
+            chapter_fraction = row.chapter_fraction or 0,
+        }
+        return true
+    end
+
+    -- 目录已在本地缓存时同步出结果：关书后异步回调不一定还能回来，别卡在这上面。
+    local list = require("source.toc").read(source.id, link.book_id)
+    if type(list) == "table" and #list > 0 and deliver(list) then return nil end
+
+    return Linked.tocAsync(source, link.book_id, function(toc)
+        if type(toc) ~= "table" or #toc == 0 then cb(nil, "no toc"); return end
+        if not deliver(toc) then cb(nil, "no chapter") end
+    end)
 end
 
 return Linked

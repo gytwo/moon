@@ -273,6 +273,11 @@ function Store:build(ctx, state, opts)
             require("desktop.detail").open(self.desktop, "store", item)
         end
     end
+    -- 长按直接弹详情页那份按钮，省去点进详情这一步。
+    opts.on_hold = function(item, dimen)
+        if item.feed then return end
+        require("desktop.detail").openMenu(self.desktop, item, dimen, "store")
+    end
     opts.on_back = #self.trail > 0 and function()
         self:browse(function(trail) trail[#trail] = nil end)
     end or nil
