@@ -69,6 +69,10 @@ local function infoItems(book, owner)
     for _idx, item in ipairs({
         { _("来源"), sid == "zlib" and _("Z站") or sid == "opds" and _("OPDS")
             or sid and ((require("source.registry").meta(sid) or {}).name or sid) },
+        -- 聚合类书源（一本书来自它背后的某个平台，如书山聚合 → 番茄小说 / QQ阅读）：
+        -- 按约定把平台名放在 meta.source.platform 里，有就多显示一行。
+        { _("平台"), type(m.source) == "table" and type(m.source.platform) == "string"
+            and m.source.platform or nil },
         { _("状态"), m.status },
         { _("标签"), m.tags, true, true },
         { _("格式"), format and format:upper() },

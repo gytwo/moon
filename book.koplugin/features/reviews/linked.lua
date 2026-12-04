@@ -850,11 +850,21 @@ function Linked.target(ui, cache, redraw)
             and source:configured() and source:paragraphReviewsEnabled()
         local want_own = link.pull_own_notes == true and source ~= nil
             and source:configured() and type(source.pullNotesAsync) == "function"
+        require("utils.log").info("book.reviews link check", tostring(link.source_id),
+            "book_id", tostring(link.book_id),
+            "resolved", source ~= nil,
+            "pull_reviews", tostring(link.pull_reviews),
+            "configured", source ~= nil and tostring(source:configured()) or "-",
+            "enabled", source ~= nil and tostring(source:paragraphReviewsEnabled()) or "-",
+            "want_reviews", tostring(want_reviews))
         if want_reviews or want_own then
             targets[#targets + 1] = linkTarget(ui, link, source, cache, redraw)
         end
     end
-    if #targets == 0 then return nil end
+    if #targets == 0 then
+        require("utils.log").info("book.reviews no target")
+        return nil
+    end
     if #targets == 1 then return targets[1] end
     local keys = {}
     for i, t in ipairs(targets) do keys[i] = t.key end
