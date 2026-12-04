@@ -528,8 +528,16 @@ end
 --- 打开某句的段评；在线取最新，离线且没缓存由源立即回错。
 ---@param identity BookIdentity 章会话身份（属主源提供 paragraphReviewPageAsync）
 ---@param spot { range: string, text: string, total: integer, heading?: string }
-function Sheet.open(identity, spot)
-    Sheet:new{ identity = identity, spot = spot, title = spot.heading }:show()
+---@param opts { snapshot: ReviewSheetItem[]|nil, title: string|nil }|nil
+---   snapshot：不走网络，直接显示这批条目（自己的笔记用它，内容在本地就有）
+function Sheet.open(identity, spot, opts)
+    opts = opts or {}
+    Sheet:new{
+        identity = identity,
+        spot = spot,
+        title = opts.title or spot.heading,
+        snapshot = opts.snapshot,
+    }:show()
 end
 
 --- 打开某条评论的回复。range 带评论 id，引用是这条评论的正文。

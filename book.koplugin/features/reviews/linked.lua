@@ -617,6 +617,67 @@ local function chapterOf(link, remote_toc, local_title)
     return best
 end
 
+--- 自己的划线（含私密）并进同一批标记。
+--- 云端 bookmarklist 一次就能拿到整本的划线，比按章拉段评省事；这里只挑出与
+--- 当前这批来源章对得上的，转成和热点同样的 spot 结构交给上层定位。
+---@param ui table
+---@param source ParagraphReviewSource
+---@param link ReviewLink
+---@param chapter BookChapter
+---@param identity BookIdentity 来源侧身份（chapter_idx = chapter.idx）
+---@param key string
+---@param cache ReviewLinkCache
+---@param entries ReviewEntry[]
+---@param redraw fun()
+function Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, entries, redraw)
+    if link.pull_own_notes ~= true then return end
+    -- 扩展源没装或建不出来时 source 是 nil：这一项就是没有数据，不是错误。
+    if type(source) ~= "table" or type(source.pullNotesAsync) ~= "function" then return end
+    cache.own_notes = cache.own_notes or {}
+    cache.own_loading = cache.own_loading or {}
+    local notes = cache.own_notes[key]
+    if notes then
+        for _idx, spot in ipairs(notes) do entries[#entries + 1] = { identity = identity, spot = spot } end
+        return
+    end
+    local loading = cache.own_loading[key]
+    if loading and not (type(loading) == "number" and os.time() - loading >= RETRY) then return end
+    local done = false
+    -- 拉整本：一次请求换全部划线，再挑本章的。
+    local job = source:pullNotesAsync({ source_id = source.id, stable_id = link.book_id, source = source },
+        function(annotations, err)
+            done = true
+            if not annotations then
+                logger.warn("book.reviews own notes failed", err)
+                cache.own_loading[key] = os.time()
+                return
+            end
+            cache.own_loading[key] = nil
+            -- toAnnotations 已把云端章 uid 换成来源目录里的章号（Toc.index），
+            -- 和 chapter.idx 同一套编号，直接比即可。
+            local list = {}
+            for _idx, ann in ipairs(annotations) do
+                local range, text = ann.wr_range, ann.text
+                if type(range) == "string" and range ~= ""
+                        and type(text) == "string" and text ~= ""
+                        and tonumber(ann.chapter_idx) == chapter.idx then
+                    list[#list + 1] = {
+                        range = range,
+                        text = text,
+                        total = 0,       -- 自己的划线没有段评，靠这个字段区分"不是热点"
+                        own = true,
+                        note = ann.note,
+                        datetime = ann.datetime,
+                    }
+                end
+            end
+            cache.own_notes[key] = list
+            logger.info("book.reviews own notes", chapter.idx, chapter.title, "count", #list)
+            redraw()
+        end)
+    if not done then cache.own_loading[key] = job end
+end
+
 --- 当前页附近该来源章的热点；还没拉的发起后台拉取（拉到后 redraw），失败的过 RETRY 秒再试。
 ---@param ui table
 ---@param source ParagraphReviewSource
@@ -654,25 +715,30 @@ function Linked.entries(ui, source, link, toc, cache, redraw)
     for _idx, chapter in ipairs(chapters) do
         local identity = { source_id = source.id, stable_id = book_id, chapter_idx = chapter.idx, source = source }
         local key = book_id .. "\0" .. tostring(chapter.uid)
-        local hotspots, loading = cache.hotspots[key], cache.loading[key]
-        if hotspots then
-            for _spot_idx, spot in ipairs(hotspots) do entries[#entries + 1] = { identity = identity, spot = spot } end
-        elseif not loading or (type(loading) == "number" and os.time() - loading >= RETRY) then
-            local done = false
-            local job = source:paragraphHotspotsAsync(identity, function(fetched, err)
-                done = true
-                if not fetched then
-                    logger.warn("book.reviews chapter failed", chapter.idx, err)
-                    cache.loading[key] = os.time()
-                    return
-                end
-                cache.loading[key] = nil
-                cache.hotspots[key] = fetched
-                logger.info("book.reviews chapter", chapter.idx, chapter.title, "hotspots", #fetched)
-                redraw()
-            end)
-            if not done then cache.loading[key] = job end
+        -- 两个数据源各有自己的开关：拉取段评（他人，公开）、拉取我的划线（含私密）。
+        -- 各自缺席就整块不拉，用户可以只看其中一边。
+        if link.pull_reviews == true then
+            local hotspots, loading = cache.hotspots[key], cache.loading[key]
+            if hotspots then
+                for _spot_idx, spot in ipairs(hotspots) do entries[#entries + 1] = { identity = identity, spot = spot } end
+            elseif not loading or (type(loading) == "number" and os.time() - loading >= RETRY) then
+                local done = false
+                local job = source:paragraphHotspotsAsync(identity, function(fetched, err)
+                    done = true
+                    if not fetched then
+                        logger.warn("book.reviews chapter failed", chapter.idx, err)
+                        cache.loading[key] = os.time()
+                        return
+                    end
+                    cache.loading[key] = nil
+                    cache.hotspots[key] = fetched
+                    logger.info("book.reviews chapter", chapter.idx, chapter.title, "hotspots", #fetched)
+                    redraw()
+                end)
+                if not done then cache.loading[key] = job end
+            end
         end
+        Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, entries, redraw)
     end
     return entries
 end
@@ -759,10 +825,14 @@ function Linked.target(ui, cache, redraw)
     local targets = {}
     for _idx, link in ipairs(Linked.list(ui)) do
         local source = Lender.get(link.source_id) --[[@as ParagraphReviewSource|nil]]
-        -- 两道开关：来源全局的「显示段评」，和这本书自己的「拉取段评」（默认关）。
-        -- 后者让只想上报阅读数据的书不必去拉段评。
-        if source and source:configured() and source:paragraphReviewsEnabled()
-                and link.pull_reviews == true then
+        -- 两个数据源各有自己的开关，任一开着就要建 target：
+        --   拉取段评      走来源全局的「显示段评」，再由这本书自己的开关放行；
+        --   拉取我的划线  与「显示段评」无关 —— 那是自己的数据，不是别人的评论。
+        local want_reviews = link.pull_reviews == true and source ~= nil
+            and source:configured() and source:paragraphReviewsEnabled()
+        local want_own = link.pull_own_notes == true and source ~= nil
+            and source:configured() and type(source.pullNotesAsync) == "function"
+        if want_reviews or want_own then
             targets[#targets + 1] = linkTarget(ui, link, source, cache, redraw)
         end
     end

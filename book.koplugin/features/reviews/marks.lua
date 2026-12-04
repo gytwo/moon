@@ -17,6 +17,8 @@ local PageMarks = require("reader.page_marks")
 local Perf = require("utils.perf")
 local UIManager = require("ui/uimanager")
 local logger = require("utils.log")
+local _ = require("gettext")
+local T = require("ffi/util").template
 
 local RETRY = 60
 
@@ -387,6 +389,53 @@ local function fetch(self, target)
     if not done then self.job = job end
 end
 
+--- 当前登录账号的昵称。来源的设置模块自己会报（账号页用的就是它），取不到留空。
+---@param identity BookIdentity|nil
+---@return string
+local function accountName(identity)
+    local source_id = identity and identity.source_id
+    if not source_id then return "" end
+    local ok, mod = pcall(function()
+        return require("desktop.pages.setting.source").loadSetting(source_id)
+    end)
+    if not ok or type(mod) ~= "table" or type(mod.rowStatus) ~= "function" then return "" end
+    local got, status = pcall(mod.rowStatus)
+    if not got or type(status) ~= "string" then return "" end
+    -- 未登录时它回的是提示文案，不是名字。
+    if status == "" or status:find(_("未登录"), 1, true) then return "" end
+    return status
+end
+
+--- 点开一处标记。
+--- 自己的笔记（pull_own_notes 拉回来的）内容就在 spot.note 里，直接作为首批条目交给弹窗，
+--- 不去请求段评 —— 那条路径查的是别人的评论，自己写的想法不在里面。
+---@param identity BookIdentity
+---@param spot table
+local function openSpot(identity, spot)
+    local Sheet = require("features.reviews.sheet")
+    if not spot.own then
+        Sheet.open(identity, spot)
+        return
+    end
+    -- 标题跟随弹窗的命名习惯：「来源 · 笔记」。
+    local source_id = identity and identity.source_id
+    local meta = source_id and require("source.registry").meta(source_id) or nil
+    local title = meta and T(_("%1 · 笔记"), meta.name) or _("笔记")
+    local note = spot.note
+    local snapshot
+    if type(note) == "string" and note ~= "" then
+        -- 作者就是当前登录账号：这些是本人账号下的想法，登录时已经拿到了昵称。
+        snapshot = { {
+            id = "", author = accountName(identity), content = note,
+            time = spot.datetime or "", likes = 0, replies = 0,
+        } }
+    else
+        -- 只有划线没有想法：给一条空列表，弹窗显示「暂无评论」而不是去拉别人的段评。
+        snapshot = {}
+    end
+    Sheet.open(identity, spot, { snapshot = snapshot, title = title })
+end
+
 --- 视口变了就重算屏上标记；目标变了重新拉取，失败的到点再拉。
 function ReviewMarks:updateView()
     local target = currentTarget(self)
@@ -411,7 +460,7 @@ function ReviewMarks:updateView()
             boxes = placement.boxes,
             badge = entry.spot.badge,
             heading = entry.spot.heading,
-            tap = function() require("features.reviews.sheet").open(entry.identity, entry.spot) end,
+            tap = function() openSpot(entry.identity, entry.spot) end,
         }
     end
     self.current = marks
@@ -428,7 +477,9 @@ function ReviewMarks:marks()
     local bubble_fill = conf.bubble_fill ~= false
     for i = #self.current, 1, -1 do
         local mark = self.current[i]
-        if mark.spot.total == 0 and not mark.heading then
+        -- total=0 又没有标题的是"没有段评"的空热点，丢掉；自己的划线也是 total=0，
+        -- 但它带 own 标记，要留下来（只读展示，点开显示自己的笔记）。
+        if mark.spot.total == 0 and not mark.heading and not mark.spot.own then
             table.remove(self.current, i)
         else
             mark.style, mark.gray, mark.offset = style, gray, offset

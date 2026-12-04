@@ -360,14 +360,21 @@ function Link.open(ui)
         if Linked.supported(ui.document) then
             items[#items + 1] = linkItem("pull_reviews", _("拉取段评"))
         end
+        -- 笔记：自己账号下的划线（含别人看不到的私密），跨设备同步用。
+        -- 独立开关，与拉取段评互不依赖；只有微信读书有这条接口。
+        if id == "weread" and Linked.supported(ui.document) then
+            items[#items + 1] = linkItem("pull_own_notes", _("拉取笔记"))
+        end
         -- 能给本地书回报阅读数据的来源：目前只有微信读书（时长 + 进度 + 标注都能上传）。
         -- 番茄只有 putProgressAsync，不带时长也不带百分比，更没有标注上传，不给开关。
         if id == "weread" then
             --- 「上报时间的两种档位」互斥：只报时间不下载章节原文，报进度必然要下一次。
             --- 标注是独立的一项，它同样需要原文（缓存在同一处）。
-            local function reportItem(field, text, exclusive_with)
+            --- hint 走 mandatory：右侧灰字，和选项同行，超宽自动省略。
+            local function reportItem(field, text, exclusive_with, hint)
                 return {
                     text = text,
+                    mandatory = hint,
                     checked = mine[field] == true,
                     callback = function()
                         local on = not mine[field]
@@ -389,10 +396,12 @@ function Link.open(ui)
             -- 只报时间：时长 + 来源已有的坐标，不下章节原文。
             items[#items + 1] = reportItem("report_hours", _("上报阅读时间"), { "report_progress" })
             -- 报时间与进度：时长 + 本地真实位置，要下章节原文才能换算坐标。
-            items[#items + 1] = reportItem("report_progress", _("上报阅读时间和进度"), { "report_hours" })
+            items[#items + 1] = reportItem("report_progress", _("上报阅读时间和进度"),
+                { "report_hours" }, _("需云端原文以定位"))
             -- 标注要把本地划线换算成来源章节里的字符区间，同样需要原文。
             if Linked.supported(ui.document) then
-                items[#items + 1] = reportItem("report_notes", _("上报阅读标注"))
+                items[#items + 1] = reportItem("report_notes", _("上报阅读标注"), nil,
+                    _("需云端原文以定位"))
             end
         end
         items[#items + 1] = { text = _("解除关联"), callback = function()
