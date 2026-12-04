@@ -362,22 +362,35 @@ function Link.open(ui)
         end
         -- 能给本地书回报阅读数据的来源：目前只有微信读书（时长 + 进度 + 标注都能上传）。
         -- 番茄只有 putProgressAsync，不带时长也不带百分比，更没有标注上传，不给开关。
-        -- 这里按来源 id 硬判断：靠方法探测试过 rawget / type()，继承 SourceBase 的通用壳子
-        -- 和真正实现分不干净。
         if id == "weread" then
-            local function reportItem(field, text)
-                return linkItem(field, text, function()
-                    -- 第一次开启：把这本书之前攒的时长全部作废，只报之后新读的。
-                    -- 否则会把本地旧帐一次性灌到云端书上。
-                    if field == "report_progress" and identity and identity.stable_id then
-                        require("book.stats").discardPending(identity.source_id, identity.stable_id)
-                    end
-                end)
+            --- 「上报时间的两种档位」互斥：只报时间不下载章节原文，报进度必然要下一次。
+            --- 标注是独立的一项，它同样需要原文（缓存在同一处）。
+            local function reportItem(field, text, exclusive_with)
+                return {
+                    text = text,
+                    checked = mine[field] == true,
+                    callback = function()
+                        local on = not mine[field]
+                        mine[field] = on
+                        if on then
+                            -- 打开这一档就关掉互斥的那一档，避免两份请求各推一套坐标。
+                            for _i, other in ipairs(exclusive_with or {}) do mine[other] = nil end
+                            -- 第一次开启：把这本书之前攒的时长全部作废，只报之后新读的。
+                            -- 否则会把本地旧帐一次性灌到云端书上。
+                            if identity and identity.stable_id then
+                                require("book.stats").discardPending(identity.source_id, identity.stable_id)
+                            end
+                        end
+                        writeLinks(ui, identity, withLink(ui, identity, mine))
+                        UIManager:nextTick(function() openSource(id) end)
+                    end,
+                }
             end
-            -- 时长和进度在来源那边是同一条请求（服务端要同请求才改坐标），一个开关就够。
-            items[#items + 1] = reportItem("report_progress", _("上报阅读时间和进度"))
-            -- 标注要把本地划线换算成来源章节里的字符区间，同样得有按页取原文的能力；
-            -- PDF / 漫画给不出，就不显示这项。
+            -- 只报时间：时长 + 来源已有的坐标，不下章节原文。
+            items[#items + 1] = reportItem("report_hours", _("上报阅读时间"), { "report_progress" })
+            -- 报时间与进度：时长 + 本地真实位置，要下章节原文才能换算坐标。
+            items[#items + 1] = reportItem("report_progress", _("上报阅读时间和进度"), { "report_hours" })
+            -- 标注要把本地划线换算成来源章节里的字符区间，同样需要原文。
             if Linked.supported(ui.document) then
                 items[#items + 1] = reportItem("report_notes", _("上报阅读标注"))
             end
