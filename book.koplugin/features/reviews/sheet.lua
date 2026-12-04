@@ -83,6 +83,7 @@ end
 ---@field passage { pos0: string, pos1: string }|nil 回复页保留的原句坐标，存笔记用。不能叫 anchor，那是弹窗定位。
 ---@field reply_preview WechatReview[]|nil 直接显示已有预览，不请求或假造完整回复分页
 ---@field snapshot ReviewSheetItem[]|nil 整书评论首批，只做本地排版翻页
+---@field lead ReviewSheetItem[]|nil 先摆出来的条目（自己的笔记），后面照常续拉段评
 ---@field title string|nil 整书评论标题
 ---@field items (WechatReview|ReviewSheetItem)[]
 ---@field cards table[] 按 items 下标缓存的卡片
@@ -133,8 +134,15 @@ function Sheet:init()
     local meta = source_id and require("source.registry").meta(source_id) or nil
     self.source_label = meta and meta.name or nil
     self.items, self.cards, self.page, self.max_idx = self.snapshot or self.reply_preview or {}, {}, 1, 0
+    -- lead：先摆出来的几条（自己的笔记），但它不顶替段评，后面照样联网续拉。
+    if self.lead then
+        local merged = {}
+        for _idx, item in ipairs(self.lead) do merged[#merged + 1] = item end
+        for _idx, item in ipairs(self.items) do merged[#merged + 1] = item end
+        self.items = merged
+    end
     self.loaded = self.snapshot ~= nil or self.reply_preview ~= nil
-    self.more = not self.loaded
+    self.more = not (self.snapshot ~= nil or self.reply_preview ~= nil)
     if self.loaded then self.total = self.spot.total end
     self.closed = false
     self.generation = (self.generation or 0) + 1
@@ -397,12 +405,24 @@ function Sheet:rebuild()
     local pages = #self.pages
     local can_digest = not self.snapshot and #self.items > 0 and require("ai").isConfigured()
     -- 标题：有来源名就「微信读书 · 段评 · 共 N 条」，认不出来源时退回「段评 · 共 N 条」。
+    -- 带了自己的笔记时改成「笔记 + 段评」：笔记固定一条，段评条数按来源报的数。
     local label = self.source_label
+    local lead_count = self.lead and #self.lead or 0
     local review_title, review_title_loaded
     if label then
         review_title, review_title_loaded = T(_("%1 · 段评"), label), T(_("%1 · 段评 · 共 %2 条"), label, self.total)
     else
         review_title, review_title_loaded = _("段评"), T(_("段评 · 共 %1 条"), self.total)
+    end
+    if lead_count > 0 then
+        local reviewed = lead_count + (tonumber(self.total) or 0)
+        if label then
+            review_title = T(_("%1 · 笔记 + 段评"), label)
+            review_title_loaded = T(_("%1 · 笔记 + 段评 · 共 %2 条"), label, reviewed)
+        else
+            review_title = _("笔记 + 段评")
+            review_title_loaded = T(_("笔记 + 段评 · 共 %1 条"), reviewed)
+        end
     end
     local bar = TitleBar.widget({
         width = w,
@@ -528,8 +548,9 @@ end
 --- 打开某句的段评；在线取最新，离线且没缓存由源立即回错。
 ---@param identity BookIdentity 章会话身份（属主源提供 paragraphReviewPageAsync）
 ---@param spot { range: string, text: string, total: integer, heading?: string }
----@param opts { snapshot: ReviewSheetItem[]|nil, title: string|nil }|nil
+---@param opts { snapshot: ReviewSheetItem[]|nil, lead: ReviewSheetItem[]|nil, title: string|nil }|nil
 ---   snapshot：不走网络，直接显示这批条目（自己的笔记用它，内容在本地就有）
+---   lead：先摆出来但**不**顶替段评，后面照常续拉（同一句既有笔记又有段评时用）
 function Sheet.open(identity, spot, opts)
     opts = opts or {}
     Sheet:new{
@@ -537,6 +558,7 @@ function Sheet.open(identity, spot, opts)
         spot = spot,
         title = opts.title or spot.heading,
         snapshot = opts.snapshot,
+        lead = opts.lead,
     }:show()
 end
 

@@ -407,8 +407,8 @@ local function accountName(identity)
 end
 
 --- 点开一处标记。
---- 自己的笔记（pull_own_notes 拉回来的）内容就在 spot.note 里，直接作为首批条目交给弹窗，
---- 不去请求段评 —— 那条路径查的是别人的评论，自己写的想法不在里面。
+--- 自己的笔记（pull_own_notes 拉回来的）内容就在 spot.note 里，直接摆成弹窗第一行；
+--- 同一句若也有段评（spot.total > 0），后面照常联网续拉，两样都看得到。
 ---@param identity BookIdentity
 ---@param spot table
 local function openSpot(identity, spot)
@@ -421,19 +421,23 @@ local function openSpot(identity, spot)
     local source_id = identity and identity.source_id
     local meta = source_id and require("source.registry").meta(source_id) or nil
     local title = meta and T(_("%1 · 笔记"), meta.name) or _("笔记")
+    local lead = {}
     local note = spot.note
-    local snapshot
     if type(note) == "string" and note ~= "" then
         -- 作者就是当前登录账号：这些是本人账号下的想法，登录时已经拿到了昵称。
-        snapshot = { {
+        lead[1] = {
             id = "", author = accountName(identity), content = note,
             time = spot.datetime or "", likes = 0, replies = 0,
-        } }
-    else
-        -- 只有划线没有想法：给一条空列表，弹窗显示「暂无评论」而不是去拉别人的段评。
-        snapshot = {}
+        }
     end
-    Sheet.open(identity, spot, { snapshot = snapshot, title = title })
+    -- 同一句确实还有段评（total > 0）才交给弹窗续拉，笔记摆在第一行，标题由弹窗拼成
+    -- 「笔记 + 段评 · 共 N 条」；没有段评就走 snapshot，标题只写笔记，也不发任何请求。
+    if (tonumber(spot.total) or 0) > 0 then
+        -- 没有想法的纯划线不进 lead，标题就不该提「笔记」。
+        Sheet.open(identity, spot, { lead = #lead > 0 and lead or nil })
+    else
+        Sheet.open(identity, spot, { snapshot = lead, title = title })
+    end
 end
 
 --- 视口变了就重算屏上标记；目标变了重新拉取，失败的到点再拉。

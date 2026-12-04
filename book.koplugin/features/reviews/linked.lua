@@ -629,15 +629,25 @@ end
 ---@param cache ReviewLinkCache
 ---@param entries ReviewEntry[]
 ---@param redraw fun()
-function Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, entries, redraw)
+---@param hotspots WechatReviewHotspot[]|nil 本章的段评热点，用来记下同句的段评条数
+function Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, entries, redraw, hotspots)
     if link.pull_own_notes ~= true then return end
     -- 扩展源没装或建不出来时 source 是 nil：这一项就是没有数据，不是错误。
     if type(source) ~= "table" or type(source.pullNotesAsync) ~= "function" then return end
     cache.own_notes = cache.own_notes or {}
     cache.own_loading = cache.own_loading or {}
+    -- 同句的段评条数每次现算：段评是异步拉的，笔记缓存时它可能还没到，
+    -- 把当时的 0 固化下来，之后再有点评也不会续拉。
+    local total_by_range = {}
+    for _spot_idx, spot in ipairs(hotspots or {}) do
+        if spot.range then total_by_range[spot.range] = spot.total or 0 end
+    end
     local notes = cache.own_notes[key]
     if notes then
-        for _idx, spot in ipairs(notes) do entries[#entries + 1] = { identity = identity, spot = spot } end
+        for _idx, spot in ipairs(notes) do
+            spot.total = total_by_range[spot.range] or 0
+            entries[#entries + 1] = { identity = identity, spot = spot }
+        end
         return
     end
     local loading = cache.own_loading[key]
@@ -655,6 +665,7 @@ function Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, 
             cache.own_loading[key] = nil
             -- toAnnotations 已把云端章 uid 换成来源目录里的章号（Toc.index），
             -- 和 chapter.idx 同一套编号，直接比即可。
+            -- total 不在这里定死：段评可能还没拉回来，交给下次进 appendOwnNotes 时现算。
             local list = {}
             for _idx, ann in ipairs(annotations) do
                 local range, text = ann.wr_range, ann.text
@@ -664,7 +675,7 @@ function Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, 
                     list[#list + 1] = {
                         range = range,
                         text = text,
-                        total = 0,       -- 自己的划线没有段评，靠这个字段区分"不是热点"
+                        total = 0,
                         own = true,
                         note = ann.note,
                         datetime = ann.datetime,
@@ -715,13 +726,13 @@ function Linked.entries(ui, source, link, toc, cache, redraw)
     for _idx, chapter in ipairs(chapters) do
         local identity = { source_id = source.id, stable_id = book_id, chapter_idx = chapter.idx, source = source }
         local key = book_id .. "\0" .. tostring(chapter.uid)
-        -- 两个数据源各有自己的开关：拉取段评（他人，公开）、拉取我的划线（含私密）。
+        -- 两个数据源各有自己的开关：拉取段评（他人，公开）、拉取笔记（含私密）。
         -- 各自缺席就整块不拉，用户可以只看其中一边。
+        local hotspots
         if link.pull_reviews == true then
-            local hotspots, loading = cache.hotspots[key], cache.loading[key]
-            if hotspots then
-                for _spot_idx, spot in ipairs(hotspots) do entries[#entries + 1] = { identity = identity, spot = spot } end
-            elseif not loading or (type(loading) == "number" and os.time() - loading >= RETRY) then
+            hotspots = cache.hotspots[key]
+            local loading = cache.loading[key]
+            if not hotspots and (not loading or (type(loading) == "number" and os.time() - loading >= RETRY)) then
                 local done = false
                 local job = source:paragraphHotspotsAsync(identity, function(fetched, err)
                     done = true
@@ -738,7 +749,14 @@ function Linked.entries(ui, source, link, toc, cache, redraw)
                 if not done then cache.loading[key] = job end
             end
         end
-        Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, entries, redraw)
+        -- 自己的笔记排在段评前面：绘制先到先占位，同一句两样都有时点按落在笔记上，
+        -- 弹窗里再把自己的想法摆第一行、段评接在后面。
+        Linked.appendOwnNotes(ui, source, link, chapter, identity, key, cache, entries, redraw, hotspots)
+        if hotspots then
+            for _spot_idx, spot in ipairs(hotspots) do
+                entries[#entries + 1] = { identity = identity, spot = spot }
+            end
+        end
     end
     return entries
 end
