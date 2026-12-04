@@ -105,53 +105,128 @@ local function choose(ui, source, book, identity)
     end
 end
 
---- 输入书名和作者 → 搜索 → 选书。作者可空，用来从同名书里收窄。
+--- 输入书名和作者 → 先搜书架 → 书架没有才问要不要搜书城。作者可空，用来从同名书里收窄。
 ---@param ui table
 ---@param source ParagraphReviewSource
 ---@param identity BookIdentity|nil
 local function search(ui, source, identity)
     local props = ui.doc_props or {}
+    local Lender = require("features.reviews.lender")
+
+    --- 列书目并绑定。命中书架与命中书城共用这一份。
+    local function showBooks(books, title)
+        local items = {}
+        for i, book in ipairs(books) do
+            items[i] = {
+                text = book.title,
+                subtitle = book.author or Link.credit(book),
+                callback = function() choose(ui, source, book, identity) end,
+            }
+        end
+        require("ui.themes.widgets.list"):new{ title = title, items = items }:show()
+    end
+
+    --- 书城搜索。
+    local function searchStore(title, author)
+        if not require("ui/network/manager"):isConnected() then
+            toast(_("未联网，无法搜索"))
+            return
+        end
+        Lender.search(source, title, function(books, err)
+            if not books then
+                toast(err or _("搜索失败"))
+                return
+            end
+            if #books == 0 then
+                toast(_("没有找到这本书"))
+                return
+            end
+            showBooks(books, T(_("选择%1书目"), Lender.label(source.id)))
+        end, author)
+    end
+
+    --- 书架里按书名（含作者时再按作者）筛。
+    local function matchShelf(books, title, author)
+        local Text = require("utils.text")
+        local want_title = Text.trim(title or ""):lower()
+        local want_author = Text.trim(author or ""):lower()
+        local out = {}
+        for _idx, book in ipairs(books) do
+            local name = (book.title or ""):lower()
+            local by = (book.author or ""):lower()
+            if (want_title == "" or name:find(want_title, 1, true))
+                    and (want_author == "" or by:find(want_author, 1, true)) then
+                out[#out + 1] = book
+            end
+        end
+        return out
+    end
+
+    ---@param title string
+    ---@param author string
+    local function start(title, author)
+        local Text = require("utils.text")
+        if Text.trim(title or "") == "" and Text.trim(author or "") == "" then
+            toast(_("请输入书名或作者"))
+            return
+        end
+        if not require("ui/network/manager"):isConnected() then
+            toast(_("未联网，无法搜索"))
+            return
+        end
+        local client = source._client
+        if not (client and type(client.shelfSyncAsync) == "function") then
+            searchStore(title, author)
+            return
+        end
+        -- 先看书架：自己书架上有的，直接绑那一本，不用去书城翻。
+        client:shelfSyncAsync(function(wire, err)
+            if not wire then
+                searchStore(title, author)
+                return
+            end
+            local shelf = {}
+            for _idx, entry in ipairs(wire.books or {}) do
+                local info = entry.bookInfo or entry
+                local book_id = entry.bookId or info.bookId
+                if book_id then
+                    shelf[#shelf + 1] = {
+                        book_id = tostring(book_id),
+                        title = info.title or entry.title or "",
+                        author = info.author or entry.author,
+                    }
+                end
+            end
+            local matched = matchShelf(shelf, title, author)
+            if #matched > 0 then
+                showBooks(matched, _("从书架选择书目"))
+                return
+            end
+            -- 书架没有：问一句再去书城翻，别默认就往书城搜。
+            require("ui.themes.widgets.confirm"):new{
+                text = T(_("书架中没有「%1」，要去书城搜索吗？"), Text.trim(title or "")),
+                ok_text = _("搜索书城"),
+                ok_callback = function() searchStore(title, author) end,
+                cancel_text = _("取消"),
+            }:show()
+        end)
+    end
+
     require("ui.themes.widgets.input"):new{
-        title = T(_("搜索%1书目"), require("features.reviews.lender").label(source.id)),
+        title = T(_("搜索%1书目"), Lender.label(source.id)),
         fields = {
             { text = props.title or "", hint = _("书名") },
             { hint = _("作者") },
         },
-        callback = function(title, author)
-            local Text = require("utils.text")
-            if Text.trim(title or "") == "" and Text.trim(author or "") == "" then
-                toast(_("请输入书名或作者"))
-                return
-            end
-            if not require("ui/network/manager"):isConnected() then
-                toast(_("未联网，无法搜索"))
-                return
-            end
-            require("features.reviews.lender").search(source, title, function(books, err)
-                if not books then
-                    toast(err or _("搜索失败"))
-                    return
-                end
-                if #books == 0 then
-                    toast(_("没有找到这本书"))
-                    return
-                end
-                local items = {}
-                for i, book in ipairs(books) do
-                    items[i] = {
-                        text = book.title,
-                        subtitle = Link.credit(book),
-                        callback = function() choose(ui, source, book, identity) end,
-                    }
-                end
-                require("ui.themes.widgets.list"):new{ title = T(_("选择%1书目"), require("features.reviews.lender").label(source.id)), items = items }:show()
-            end, author)
-        end,
+        callback = start,
     }:show()
 end
 
---- 当前文档能关联：排版引擎文档（EPUB、AZW3、TXT、FB2…，不含 PDF / 漫画）。
---- 微信读书的书也放开：自己上传的书在平台上没有段评，要借正版那本；本章自己有段评时不借。
+--- 当前文档能不能关联书源。
+--- 入口不再按文档类型限制：关联本身还承载「上报阅读时间和进度」，PDF 这类
+--- 没有段评的文档一样该能关联。真正决定要不要拉段评的是关联项里的「拉取段评」开关
+--- （拉取侧自己会挡掉不支持段评的文档，见 Linked.target）。
+--- 微信读书的书也放开：自己上传的书在平台上没有段评，要借正版那本。
 ---@param ui table ReaderUI
 ---@return boolean
 function Link.available(ui)
@@ -159,7 +234,7 @@ function Link.available(ui)
     -- 订阅文章（ephemeral 源）不是书，没有可关联的书目。
     if not identity or identity.ephemeral then return false end
     if not require("features.reviews.lender").registered() then return false end
-    return Linked.supported(ui.document)
+    return ui ~= nil and ui.document ~= nil
 end
 
 --- 已绑定章节：列出这本书的章名 → 来源章名的映射，点一条重新选。
@@ -260,23 +335,112 @@ function Link.open(ui)
             searchWith(id)
             return
         end
+        -- 第一行就是已关联的那本，点它重新绑定。
+        local items = {
+            { text = T(_("已关联：%1"), mine.title or ""), callback = function() searchWith(id) end },
+            { text = _("已绑定章节"), callback = function() Link.listChapterMap(ui, mine, nil) end },
+        }
+        --- 一本书自己的开关：翻状态、存盘、重开菜单刷新勾选。
+        local function linkItem(field, text, on_turn_on)
+            return {
+                text = text,
+                checked = mine[field] == true,
+                -- 单选列表的 callback 不带参数，自己翻状态；关窗后重开一次刷新勾选。
+                callback = function()
+                    local on = not mine[field]
+                    mine[field] = on
+                    writeLinks(ui, identity, withLink(ui, identity, mine))
+                    if on and on_turn_on then on_turn_on() end
+                    UIManager:nextTick(function() openSource(id) end)
+                end,
+            }
+        end
+        -- 拉取段评（默认关）：只想上报阅读数据的书不必去拉段评。
+        -- 只有能按页取文字、找原句的文档（排版引擎）才有这项；PDF / 漫画没有这套接口。
+        if Linked.supported(ui.document) then
+            items[#items + 1] = linkItem("pull_reviews", _("拉取段评"))
+        end
+        -- 笔记：自己账号下的划线（含别人看不到的私密），跨设备同步用。
+        -- 独立开关，与拉取段评互不依赖；只有微信读书有这条接口。
+        if id == "weread" and Linked.supported(ui.document) then
+            items[#items + 1] = linkItem("pull_own_notes", _("拉取笔记"))
+        end
+        -- 能给本地书回报阅读数据的来源：目前只有微信读书（时长 + 进度 + 标注都能上传）。
+        -- 番茄只有 putProgressAsync，不带时长也不带百分比，更没有标注上传，不给开关。
+        if id == "weread" then
+            --- 「上报时间的两种档位」互斥：只报时间不下载章节原文，报进度必然要下一次。
+            --- 标注是独立的一项，它同样需要原文（缓存在同一处）。
+            --- hint 走 mandatory：右侧灰字，和选项同行，超宽自动省略。
+            local function reportItem(field, text, exclusive_with, hint)
+                return {
+                    text = text,
+                    mandatory = hint,
+                    checked = mine[field] == true,
+                    callback = function()
+                        local on = not mine[field]
+                        mine[field] = on
+                        if on then
+                            -- 打开这一档就关掉互斥的那一档，避免两份请求各推一套坐标。
+                            for _i, other in ipairs(exclusive_with or {}) do mine[other] = nil end
+                            -- 第一次开启：把这本书之前攒的作废，只报之后新产生的。
+                            -- 否则本地旧帐会一次性灌到云端书上。
+                            if identity and identity.stable_id then
+                                if field == "report_notes" then
+                                    -- 标注：把当前快照记成「已推过」，历史的不再上传。
+                                    local NoteDB = require("book.note_db")
+                                    local Normalize = require("book.note.normalize")
+                                    local row = NoteDB.get(identity.source_id, identity.stable_id, 0)
+                                    local items = (row and Normalize.decode(row.payload)) or {}
+                                    local ok, encoded = pcall(require("json").encode, items)
+                                    NoteDB.setPushedPayload(identity.source_id, identity.stable_id,
+                                        (ok and type(encoded) == "string") and encoded or "[]")
+                                else
+                                    require("book.stats").discardPending(identity.source_id, identity.stable_id)
+                                end
+                            end
+                        end
+                        writeLinks(ui, identity, withLink(ui, identity, mine))
+                        UIManager:nextTick(function() openSource(id) end)
+                    end,
+                }
+            end
+            -- 只报时间：时长 + 来源已有的坐标，不下章节原文。
+            items[#items + 1] = reportItem("report_hours", _("上报阅读时间"), { "report_progress" })
+            -- 报时间与进度：时长 + 本地真实位置，要下章节原文才能换算坐标。
+            items[#items + 1] = reportItem("report_progress", _("上报阅读时间和进度"),
+                { "report_hours" }, _("需云端原文以定位"))
+            -- 标注要把本地划线换算成来源章节里的字符区间，同样需要原文。
+            if Linked.supported(ui.document) then
+                items[#items + 1] = reportItem("report_notes", _("上报阅读标注"), nil,
+                    _("需云端原文以定位"))
+            end
+        end
+        items[#items + 1] = { text = _("解除关联"), callback = function()
+            local kept = {}
+            for _idx, link in ipairs(readLinks(ui, identity)) do
+                if link.source_id ~= id then kept[#kept + 1] = link end
+            end
+            writeLinks(ui, identity, kept)
+            repaint(ui)
+            toast(T(_("已解除%1关联"), label))
+        end }
         require("ui.themes.widgets.list"):new{
             centered = true,
-            title = T(_("已关联：%1（%2）"), mine.title or "", label),
-            items = {
-                { text = _("重新绑定"), callback = function() searchWith(id) end },
-                { text = _("已绑定章节"), callback = function() Link.listChapterMap(ui, mine, nil) end },
-                { text = _("解除关联"), callback = function()
-                    local kept = {}
-                    for _idx, link in ipairs(readLinks(ui, identity)) do
-                        if link.source_id ~= id then kept[#kept + 1] = link end
-                    end
-                    writeLinks(ui, identity, kept)
-                    repaint(ui)
-                    toast(T(_("已解除%1关联"), label))
-                end },
-            },
+            title = T(_("关联%1"), label),
+            items = items,
         }:show()
+    end
+
+    --- 主菜单里这一行的副标题：这个源实际能干什么。
+    --- 已关联时显示关联的那本书；没关联时列出它支持的功能，别只写「段评来源」。
+    ---@param id string
+    ---@return string
+    local function sourceSubtitle(id)
+        -- 目前只有微信读书能回报阅读数据（时长 / 进度 / 标注都能上传）。
+        if id == "weread" then
+            return _("段评来源、上报阅读时间、进度、标注")
+        end
+        return _("段评来源")
     end
 
     local items = {}
@@ -287,12 +451,12 @@ function Link.open(ui)
         end
         items[#items + 1] = {
             text = mine and T(_("%1（已关联）"), item.label) or item.label,
-            mandatory = mine and (mine.title or "") or _("段评来源"),
+            mandatory = mine and (mine.title or "") or sourceSubtitle(item.id),
             callback = function() openSource(item.id) end,
         }
     end
     if #items == 0 then
-        toast(_("没有可用的段评来源"))
+        toast(_("没有可用的书源"))
         return
     end
     if #links > 0 then
@@ -305,7 +469,7 @@ function Link.open(ui)
             end,
         }
     end
-    require("ui.themes.widgets.list"):new{ centered = true, title = _("关联段评"), items = items }:show()
+    require("ui.themes.widgets.list"):new{ centered = true, title = _("关联书源"), items = items }:show()
 end
 
 return Link

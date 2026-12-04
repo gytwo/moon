@@ -681,6 +681,34 @@ function Book.cover(plugin, source, book, cw, ch, opts)
         end
         cover = OverlapGroup:new(overlays)
     end
+    -- 选择模式下压暗封面：整块叠一层半透明白。KOReader 原生的 dim 只把文字改成深灰
+    -- （menu.lua 的 text_fgcolor），封面本身不动，所以这里自己画。
+    -- 遮罩在 paintTo 时才去查当前选中状态：勾选变化只要重画这块区域，不用重建整页。
+    if (opts.dim or opts.dim_path) and cover then
+        local dim_path = opts.dim_path
+        local Veil = Widget:extend{}
+        function Veil:paintTo(bb, x, y)
+            local w, h = self.dimen.w, self.dimen.h
+            if w < 1 or h < 1 then return end
+            -- 每帧现查：点击勾选后不需要重建 widget 树，setDirty 这块就会变成新状态。
+            local on = self.selected
+            if self.path then
+                local FM = package.loaded["apps/filemanager/filemanager"]
+                local fm = FM and FM.instance
+                local sel = fm and fm.selected_files
+                on = sel ~= nil and sel[self.path] ~= nil
+            end
+            if not on or not bb.lightenRect then return end
+            bb:lightenRect(x, y, w, h, 0.55)
+        end
+        local veil = Veil:new{ dimen = Geom:new{ w = cw, h = ch } }
+        veil.selected = opts.dim == true
+        veil.path = dim_path
+        local group = OverlapGroup:new{ dimen = Geom:new{ w = cw, h = ch }, allow_mirroring = false }
+        group[1] = cover
+        group[2] = veil
+        return group, cw, ch
+    end
     return cover, cw, ch
 end
 
