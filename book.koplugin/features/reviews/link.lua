@@ -382,10 +382,21 @@ function Link.open(ui)
                         if on then
                             -- 打开这一档就关掉互斥的那一档，避免两份请求各推一套坐标。
                             for _i, other in ipairs(exclusive_with or {}) do mine[other] = nil end
-                            -- 第一次开启：把这本书之前攒的时长全部作废，只报之后新读的。
-                            -- 否则会把本地旧帐一次性灌到云端书上。
+                            -- 第一次开启：把这本书之前攒的作废，只报之后新产生的。
+                            -- 否则本地旧帐会一次性灌到云端书上。
                             if identity and identity.stable_id then
-                                require("book.stats").discardPending(identity.source_id, identity.stable_id)
+                                if field == "report_notes" then
+                                    -- 标注：把当前快照记成「已推过」，历史的不再上传。
+                                    local NoteDB = require("book.note_db")
+                                    local Normalize = require("book.note.normalize")
+                                    local row = NoteDB.get(identity.source_id, identity.stable_id, 0)
+                                    local items = (row and Normalize.decode(row.payload)) or {}
+                                    local ok, encoded = pcall(require("json").encode, items)
+                                    NoteDB.setPushedPayload(identity.source_id, identity.stable_id,
+                                        (ok and type(encoded) == "string") and encoded or "[]")
+                                else
+                                    require("book.stats").discardPending(identity.source_id, identity.stable_id)
+                                end
                             end
                         end
                         writeLinks(ui, identity, withLink(ui, identity, mine))

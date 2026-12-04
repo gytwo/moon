@@ -110,6 +110,9 @@ end
 ---@param startOpen fun(open_opts: table|nil)
 ---@return { cancel: fun() }|nil job 需要先等进度时返回句柄，nil 表示可以立刻打开
 local function resolveChapterAsync(source, identity, opts, startOpen)
+    -- 只管按章的书：整本书（本地 EPUB / PDF）没有「开读到哪一章」这回事，
+    -- 位置由 .sdr 决定，这里插一脚只会把正确的位置拽走。
+    if not (identity and identity.chapter_idx) then return nil end
     if opts and opts.chapter_idx then return nil end
     if type(source.getProgressAsync) ~= "function" then return nil end
     local pending = require("book.progress_db").get(identity.source_id, identity.stable_id)

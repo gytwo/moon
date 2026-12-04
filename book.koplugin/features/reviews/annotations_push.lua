@@ -1,18 +1,23 @@
 --[[--
 本地整本书的标注上报到关联书源。
 
-本地书打开的是一整本 EPUB，标注的 pos0/pos1 是 EPUB 里的坐标；
-章会话打开的是一章 HTML，坐标也落在那份 HTML 里。两边的差别只在
-「坐标属于哪份文档」，对齐方式一样：
+本地书打开的是一整本 EPUB，标注的 pos0/pos1 是 EPUB 里的坐标；章会话打开的
+是一章 HTML，坐标也在那份 HTML 里。两边的差别只在「坐标属于哪份文档」，
+对齐方式是一样的：
 
     wire = 来源章节原文（服务端那份，决定 range 的字符基数）
     flow = 本地这一章的 HTML（pos0/pos1 所属的坐标系）
     toWireRange(wire, flow, 引文, pos0, pos1) → range
 
-来源的 pushNotesAsync 只从章节缓存路径读 local_html，本地书没有那份文件。
-这里把从 EPUB 取到的章节 HTML 临时写到那个位置，推完立刻删掉：
-既不动来源插件，也不在图库里留下本地书的东西。
-来源原文（position.json）由 pushNotesAsync 自己按需拉取并缓存。
+数据取自 notes 表里这本书的快照（chapter_idx = 0）。那份快照就是阅读器侧
+.sdr 的镜像，删除判据也已经在里面：saveNotes 每次用上一份快照和当前标注对比，
+条目消失就补一条 wr_deleted 墓碑。直接读它，删除才能跟着同步出去。
+
+来源的 pushNotesAsync 一次只处理一章（chapterUid 和 range 都绑在单章上，
+那是云端按章下发的结构决定的），所以这里按章分组、逐章调用。
+它只从章节缓存路径读 local_html，本地书没有那份文件：把从 EPUB 取到的
+章节 HTML 临时写到那个位置，推完立刻删掉，既不动来源插件，也不在图库里
+留下本地书的东西。
 
 @module koplugin.book.features.reviews.annotations_push
 --]]
@@ -22,32 +27,98 @@ local _ = require("gettext")
 
 local AnnotationsPush = {}
 
---- 把本地标注按来源章节分组。
---- 只有标出文字的条目能上传：纯书签没有引文，来源不接受。
----@param items table[] KOReader 标注数组
+--- 本书的标注快照（chapter_idx = 0：整本文件）。
+---@param source_id string 本地书来源 id
+---@param stable_id string 本地书 id
+---@return table[]
+local function snapshot(source_id, stable_id)
+    local Normalize = require("book.note.normalize")
+    local row = require("book.note_db").get(source_id, stable_id, 0)
+    if not row then return {} end
+    return Normalize.decode(row.payload) or {}
+end
+
+--- 快照编码成 payload 存进 pushed_payload，下次拿来对比。
+---@param items table[]
+---@return string
+local function encode(items)
+    local ok, payload = pcall(require("json").encode, items)
+    return (ok and type(payload) == "string") and payload or "[]"
+end
+
+--- 一条标注的比对键。墓碑没有 page（contentKey 给不出），用源侧坐标自己拼。
+---@param item table
+---@return string|nil
+local function itemKey(item)
+    local Normalize = require("book.note.normalize")
+    local key = Normalize.contentKey(item)
+    if key then return key end
+    local range = item.wr_range
+    if type(range) ~= "string" or range == "" then return nil end
+    return table.concat({
+        tostring(item.chapter or ""), range,
+        tostring(item.text or ""), tostring(item.note or ""),
+        item.wr_deleted and "D" or "",
+    }, "\31")
+end
+
+--- 和上次推送成功的快照比，挑出有变化的章。
+--- 新增、内容改动、删除墓碑都算变化；没动过的章不必再去问云端。
+---@param items table[] 当前整本快照
+---@param pushed table[]|nil 上次推送时的快照
 ---@param link ReviewLink
 ---@param norm fun(title: string): string
----@return table<string, table[]>, integer skipped 章 uid → 该章标注, 跳过的条数
-local function groupByChapter(items, link, norm)
+---@return table<string, table[]> grouped 章 uid → 有变化的标注
+---@return integer changed 有变化的章数
+local function groupChanged(items, pushed, link, norm)
     local map = link.chapter_map or {}
-    local out, skipped = {}, 0
+    -- 上次推送时各条的状态：键 → 内容摘要，用来判断「这一条变了没有」。
+    local before = {}
+    for _idx, item in ipairs(pushed or {}) do
+        local key = itemKey(item)
+        if key then before[key] = true end
+    end
+    local grouped, tombstones = {}, {}
+    local seen = {}
     for _idx, item in ipairs(items) do
-        local text = item.text
-        local pos0 = item.pos0
-        if type(text) == "string" and text ~= "" and type(pos0) == "string" then
-            local title = tostring(item.chapter or "")
-            local uid = title ~= "" and map[norm(title)] or nil
-            if uid and uid ~= "" then
-                out[uid] = out[uid] or {}
-                table.insert(out[uid], item)
-            else
-                skipped = skipped + 1
+        local key = itemKey(item)
+        if key then seen[key] = true end
+        local changed = not (key and before[key])
+        if item.wr_deleted or item.wr_delete_review then
+            -- 墓碑每次都要发（云端删掉才算数），但只发这次新出现的那些。
+            if changed then
+                local title = tostring(item.chapter or "")
+                local uid = title ~= "" and map[norm(title)] or nil
+                if uid and uid ~= "" then
+                    tombstones[#tombstones + 1] = item
+                    grouped[uid] = grouped[uid] or {}
+                    table.insert(grouped[uid], item)
+                end
             end
-        else
-            skipped = skipped + 1
+        elseif changed then
+            local text = item.text
+            if type(text) == "string" and text ~= "" and type(item.pos0) == "string" then
+                local title = tostring(item.chapter or "")
+                local uid = title ~= "" and map[norm(title)] or nil
+                if uid then
+                    grouped[uid] = grouped[uid] or {}
+                    table.insert(grouped[uid], item)
+                end
+            end
         end
     end
-    return out, skipped
+    -- 上次推送过、这次没了的（内容里已找不到这条键）：那一条的章也要重推。
+    for _idx, item in ipairs(pushed or {}) do
+        local key = itemKey(item)
+        if key and not seen[key] then
+            local title = tostring(item.chapter or "")
+            local uid = title ~= "" and map[norm(title)] or nil
+            if uid then grouped[uid] = grouped[uid] or {} end
+        end
+    end
+    local changed_count = 0
+    for _uid in pairs(grouped) do changed_count = changed_count + 1 end
+    return grouped, tombstones, changed_count
 end
 
 --- 临时把本地章节 HTML 写到来源期望的位置，推完由调用方删除。
@@ -57,9 +128,10 @@ end
 ---@param html string
 ---@return string|nil path 写入成功返回路径，失败 nil
 local function placeChapterHtml(source_id, stable_id, chapter_idx, html)
-    local path = require("utils.paths").chapterPath(stable_id, chapter_idx, source_id)
+    local Paths = require("utils.paths")
+    local path = Paths.chapterPath(stable_id, chapter_idx, source_id)
     local dir = path:match("^(.+)/[^/]+$")
-    if dir then require("utils.paths").ensureDir(dir) end
+    if dir then Paths.ensureDir(dir) end
     local f = io.open(path .. ".part", "wb")
     if not f then return nil end
     local ok = f:write(html)
@@ -76,10 +148,12 @@ local function placeChapterHtml(source_id, stable_id, chapter_idx, html)
 end
 
 --- 逐章上报：每章取来源目录序号 → 写临时章节 HTML → pushNotesAsync → 删临时文件。
+--- 只推和上次成功上报相比有变化的章：没有变化就不发请求。
 ---@param opts {
 ---   owner: table 关联来源,
 ---   link: ReviewLink,
----   items: table[] KOReader 标注数组（关书前同步取好的快照）,
+---   source_id: string 本地书来源 id,
+---   stable_id: string 本地书 id,
 ---   chapter_html: fun(pos0: string): string|nil 取该标注所属章节的 HTML,
 ---   norm: fun(title: string): string,
 ---   done: fun(ok: boolean, pushed: integer, err: string|nil),
@@ -92,21 +166,37 @@ function AnnotationsPush.run(opts)
         return nil
     end
 
-    local grouped, skipped = groupByChapter(opts.items, link, opts.norm)
+    local NoteDB = require("book.note_db")
+    local Normalize = require("book.note.normalize")
+    local items = snapshot(opts.source_id, opts.stable_id)
+    -- 上次成功上报的快照；没有就是第一次，全部算变化。
+    local pushed_payload = NoteDB.pushedPayload(opts.source_id, opts.stable_id)
+    local pushed_items = pushed_payload and Normalize.decode(pushed_payload) or nil
+    local grouped, changed = groupChanged(items, pushed_items, link, opts.norm)
     local chapters = {}
     for uid, list in pairs(grouped) do
-        -- 用第一条的 DocFragment 定位本章 HTML。
-        local html = opts.chapter_html(list[1].pos0)
-        if html then chapters[#chapters + 1] = { uid = uid, items = list, html = html } end
+        -- 只带非墓碑条目去推送：墓碑走来源的删除通道，这里先不发。
+        local live = {}
+        for _idx, item in ipairs(list) do
+            if not (item.wr_deleted or item.wr_delete_review) then live[#live + 1] = item end
+        end
+        if #live > 0 then
+            -- 用第一条的 DocFragment 定位本章 HTML。
+            local html = opts.chapter_html(live[1].pos0)
+            if html then chapters[#chapters + 1] = { uid = uid, items = live, html = html } end
+        end
     end
-    logger.info("book.reviews local notes push start", "chapters", #chapters, "skipped", skipped)
+    logger.info("book.reviews local notes push start", "chapters", #chapters,
+        "changed", changed, "total", #items)
     if #chapters == 0 then
+        -- 没有变化也要记账：把当前快照记为已推送，下次才有得比。
+        NoteDB.setPushedPayload(opts.source_id, opts.stable_id, encode(items))
         done(true, 0)
         return nil
     end
 
     local cancelled, job = false, nil
-    local pushed_items, last_err = 0, nil
+    local sent, last_err = 0, nil
     local index = 1
     local placed_path
 
@@ -127,7 +217,11 @@ function AnnotationsPush.run(opts)
         index = index + 1
         if not chapter then
             cleanTemporary()
-            done(last_err == nil, pushed_items, last_err)
+            if last_err == nil then
+                -- 全部成功才记账：中途失败下轮还要重推这些章。
+                NoteDB.setPushedPayload(opts.source_id, opts.stable_id, encode(items))
+            end
+            done(last_err == nil, sent, last_err)
             return
         end
 
@@ -159,6 +253,10 @@ function AnnotationsPush.run(opts)
                     color = item.color,
                     drawer = item.drawer,
                     chapter_idx = idx,
+                    -- 上次推送留下的源侧 id：有就说明云端已有，来源据此跳过重复新增。
+                    wr_bookmark_id = item.wr_bookmark_id,
+                    wr_review_id = item.wr_review_id,
+                    wr_range = item.wr_range,
                 }
             end
             job = owner:pushNotesAsync(remote, payload, function(ok, err)
@@ -169,7 +267,7 @@ function AnnotationsPush.run(opts)
                     last_err = err or "notes push failed"
                     logger.warn("book.reviews local notes push failed", chapter.uid, last_err)
                 else
-                    pushed_items = pushed_items + #payload
+                    sent = sent + #payload
                 end
                 nextChapter()
             end)

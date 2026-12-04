@@ -377,7 +377,8 @@ local function syncReading(plugin, span)
     --- 以前靠 waiting 自减两次到期，任一路径没回调就永远推不了；改成两个标记各自置位。
     local done_progress, done_stats = false, false
     local pushed = false
-    -- 标注与章节 HTML 的快照：关书流程里同步取好，异步那一步只读它。
+    -- 标注来源章节 HTML 的快照：关书流程里同步取好，异步那一步只读它。
+    -- 标注条目本身取自 notes 表（.sdr 的库内镜像，含删除墓碑），不在这里读 ui。
     local local_notes_snapshot
     --- 本地书把标注推给关联来源：逐章换算成来源的字符区间再上传。
     --- 必须在进度那条之后跑：两者都要来源章节原文，先跑的那条会把它拉下来缓存住。
@@ -385,13 +386,13 @@ local function syncReading(plugin, span)
     ---@param ui table ReaderUI
     ---@param id BookIdentity
     local function reportLocalNotes(owner, ui, id)
-        -- 标注和章节 HTML 必须现在同步取：这一步排在进度上报之后，异步回来时
-        -- ui.annotation / ui.document 可能已经拆了。
+        -- 章节 HTML 必须现在同步取：这一步排在进度上报之后，异步回来时
+        -- ui.document 可能已经拆了。
         if not local_notes_snapshot then
-            local items = ui and ui.annotation and ui.annotation.annotations
-                or (ui and ui.doc_settings and ui.doc_settings:readSetting("annotations"))
-                or {}
             local htmls, doc = {}, ui and ui.document
+            local items = require("book.note.normalize").decode(
+                (require("book.note_db").get(id.source_id, id.stable_id, 0) or {}).payload
+            ) or {}
             for _idx, item in ipairs(items) do
                 local pos0 = item.pos0
                 if type(pos0) == "string" then
@@ -409,7 +410,7 @@ local function syncReading(plugin, span)
             for _idx, item in ipairs(Linked.list(ui)) do
                 if item.source_id == owner.id and item.book_id then link = item break end
             end
-            local_notes_snapshot = { items = items, htmls = htmls, link = link }
+            local_notes_snapshot = { htmls = htmls, link = link }
         end
         local snap = local_notes_snapshot
         if not snap.link then
@@ -419,7 +420,8 @@ local function syncReading(plugin, span)
         require("features.reviews.annotations_push").run{
             owner = owner,
             link = snap.link,
-            items = snap.items,
+            source_id = id.source_id,
+            stable_id = id.stable_id,
             chapter_html = function(pos0)
                 local frag = tostring(pos0):match("DocFragment%[(%d+)%]")
                 return frag and snap.htmls[frag] or nil

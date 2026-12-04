@@ -29,14 +29,26 @@ CREATE TABLE IF NOT EXISTS notes (
   chapter_idx INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL,
   updated_at INTEGER NOT NULL, sync_status INTEGER NOT NULL DEFAULT 0,
   account_pending INTEGER NOT NULL DEFAULT 0,
+  pushed_payload TEXT,
   PRIMARY KEY (source_id, stable_id, chapter_idx)
 );
 ]]) then return false end
     local columns, count = DB.query("PRAGMA table_info(notes);")
+    local has_account, has_pushed = false, false
     for i = 1, count do
-        if columns[2][i] == "account_pending" then return true end
+        if columns[2][i] == "account_pending" then has_account = true end
+        if columns[2][i] == "pushed_payload" then has_pushed = true end
     end
-    return DB.exec("ALTER TABLE notes ADD COLUMN account_pending INTEGER NOT NULL DEFAULT 0;") ~= nil
+    if not has_account
+            and not DB.exec("ALTER TABLE notes ADD COLUMN account_pending INTEGER NOT NULL DEFAULT 0;") then
+        return false
+    end
+    -- pushed_payload：上一次成功上报给来源时的快照。和当前 payload 一比就知道
+    -- 哪些章有增删改，只推这些章，不必每章都去问一次云端。
+    if not has_pushed and not DB.exec("ALTER TABLE notes ADD COLUMN pushed_payload TEXT;") then
+        return false
+    end
+    return true
 end)
 
 --- 书改名 / 收编时由 books_db 调用。
@@ -184,6 +196,43 @@ function NoteDB.get(source_id, stable_id, chapter_idx)
         sync_status = tonumber(sync_status) or 0,
         account_pending = tonumber(account_pending) or 0,
     }
+end
+
+--- 上一次成功上报给来源的快照；没有记录过返回 nil。
+--- 单独一列，不进 COLUMNS：它只是上报侧的账，别处读注解不该被它改形状。
+---@param source_id string
+---@param stable_id string
+---@return string|nil
+function NoteDB.pushedPayload(source_id, stable_id)
+    local result, count = DB.query(
+        "SELECT pushed_payload FROM notes WHERE source_id=? AND stable_id=? AND chapter_idx=0 LIMIT 1;",
+        source_id, stable_id)
+    -- DB.query 是列优先：result[列号][行号]。
+    if not result or count < 1 or not result[1] then return nil end
+    local payload = result[1][1]
+    if type(payload) ~= "string" or payload == "" then return nil end
+    return payload
+end
+
+--- 记下这次成功上报的快照。
+--- 行不存在时补一条空 payload 的占位（快照表里这本还没有记录，但仍要记账）。
+---@param source_id string
+---@param stable_id string
+---@param payload string
+---@return boolean
+function NoteDB.setPushedPayload(source_id, stable_id, payload)
+    if DB.exec(
+        "UPDATE notes SET pushed_payload=? WHERE source_id=? AND stable_id=? AND chapter_idx=0;",
+        payload, source_id, stable_id) == nil then
+        return false
+    end
+    local _, count = DB.query(
+        "SELECT 1 FROM notes WHERE source_id=? AND stable_id=? AND chapter_idx=0;", source_id, stable_id)
+    if count and count > 0 then return true end
+    return DB.exec(
+        [[INSERT OR IGNORE INTO notes (source_id, stable_id, chapter_idx, payload, updated_at, sync_status, pushed_payload)
+          VALUES (?, ?, 0, '[]', ?, 0, ?);]],
+        source_id, stable_id, os.time(), payload) ~= nil
 end
 
 --- 章号重排（订阅目录刷新后文章换了位置）：map[旧章号] = 新章号，map 里没有的章（文章已淘汰）删掉。
