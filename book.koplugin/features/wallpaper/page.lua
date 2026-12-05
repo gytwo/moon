@@ -34,10 +34,17 @@ local SCOPES = {
 }
 
 --- 改完设置重画所有用到壁纸的界面（updateView 末尾会顺带重建设置叠层）。
----@param desktop table
+--- desktop 为 nil 表示在阅读页里改（没有桌面可刷）：只刷阅读视图。
+---@param desktop table|nil
 local function repaint(desktop)
-    desktop:updateView()
-    UIManager:setDirty(desktop, "full")
+    if desktop then
+        desktop:updateView()
+        UIManager:setDirty(desktop, "full")
+        return
+    end
+    local ReaderUI = package.loaded["apps/reader/readerui"]
+    local ui = ReaderUI and ReaderUI.instance
+    if ui and ui.dialog then UIManager:setDirty(ui.dialog, "ui") end
 end
 
 --- 导航行；opts 即 Row.widget 参数（宽度在绘制时补上）。
