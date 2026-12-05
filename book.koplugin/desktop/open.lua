@@ -203,7 +203,13 @@ function Open.book(plugin, book, on_done, opts)
                 return
             end
             if not path then
-                Toast:new{ text = open_err or _("无法打开书籍") }:show()
+                -- 源已经就这个错误弹过自己的确认框（原因写在框里），这里只记日志，
+                -- 别再叠一个 Toast 盖上去。
+                if meta and meta.silent then
+                    require("utils.log").info("desktop.open silent failure", tostring(open_err))
+                else
+                    Toast:new{ text = open_err or _("无法打开书籍") }:show()
+                end
                 done(false)
                 return
             end
