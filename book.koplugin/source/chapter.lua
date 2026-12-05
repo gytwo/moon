@@ -603,6 +603,19 @@ function Chapter.openWithUi(source, identity, book, opts, ops, cb)
         local task_report, task_finish
         local last_step
         local title = book and book.title or identity.stable_id
+        -- 进度框的说明行。源能说清「这一章从哪取」时把来源带上：
+        -- 换源重载之后用户才知道这次是从另一边取的。
+        -- 只问正文那一半（originLabel 第二参数），段评源跟切章无关。
+        local preparing = _("正在准备章节…")
+        do
+            local src = identity and identity.source
+            if src and type(src.originLabel) == "function" then
+                local ok, label = pcall(src.originLabel, src, identity, true)
+                if ok and type(label) == "string" and label ~= "" then
+                    preparing = require("ffi/util").template(_("正在准备章节（%1）…"), label)
+                end
+            end
+        end
         local function release(path, err, meta)
             if released or cancelled then return end
             released = true
@@ -633,7 +646,7 @@ function Chapter.openWithUi(source, identity, book, opts, ops, cb)
                 run = function(report, done)
                     task_report = report
                     task_finish = done
-                    report(_("正在准备章节…"), last_step, last_step and 4 or nil)
+                    report(preparing, last_step, last_step and 4 or nil)
                     return { cancel = function()
                         cancelled = true
                         if job and job.cancel then job.cancel() end
@@ -671,11 +684,11 @@ function Chapter.openWithUi(source, identity, book, opts, ops, cb)
             end,
         }
         dialog:show()
-        dialog:set(_("正在准备章节…"))
+        dialog:set(preparing)
         ops.progress = function(step)
             last_step = step
-            if dialog then dialog:set(_("正在准备章节…"), step * 25) end
-            if task_report then task_report(_("正在准备章节…"), step, 4) end
+            if dialog then dialog:set(preparing, step * 25) end
+            if task_report then task_report(preparing, step, 4) end
         end
         job = Chapter.openAsync(source, identity, book, opts, ops, function(path, err, meta)
             closeDialog()

@@ -424,11 +424,40 @@ function Sheet:rebuild()
             review_title_loaded = T(_("笔记 + 段评 · 共 %1 条"), reviewed)
         end
     end
+    -- 副标题：这条内容取自哪个后端、哪个平台（聚合书源会返回「大灰狼 · 番茄小说」）。
+    -- 源没实现 originLabel 就不显示，别的源行为不变。
+    local subtitle
+    local src = self.identity and self.identity.source
+    if src and type(src.originLabel) == "function" then
+        local ok, text = pcall(src.originLabel, src, self.identity)
+        if ok and type(text) == "string" and text ~= "" then subtitle = text end
+    end
+    -- 点标题切换段评来源：源自己实现 toggleOrigin（返回 true 表示真的切了），
+    -- 切完重开这一个段评窗口，标题/副标题跟着更新。
+    local title_callback
+    if src and type(src.toggleOrigin) == "function" and src.originLabel then
+        title_callback = function()
+            local ok, changed = pcall(src.toggleOrigin, src, self.identity)
+            if not ok or not changed then return end
+            local spot = self.spot
+            self:dismiss()
+            require("ui/uimanager"):nextTick(function()
+                Sheet:new{
+                    identity = self.identity,
+                    spot = spot,
+                    lead = self.lead,
+                    max_idx = 0,
+                }:show()
+            end)
+        end
+    end
     local bar = TitleBar.widget({
         width = w,
         title = self.title or self.reply_preview and T(_("回复预览（%1/%2）"), #self.items, self.total) or self.reply_page
             and (self.loaded and T(_("回复 · 共 %1 条"), self.total) or _("回复"))
             or (self.loaded and review_title_loaded or review_title),
+        subtitle = subtitle,
+        title_callback = title_callback,
         left_icon = can_digest and "auto_awesome" or nil,
         left_callback = can_digest and function()
             require("features.reviews.digest").run(self.spot.text, self.items)
