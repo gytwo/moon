@@ -99,6 +99,66 @@ function Detail:chooseVolume()
     if plugin then require("desktop.open").book(plugin, b) end
 end
 
+--- 「目录」：列出这本书的目录，点哪章直接开哪章。
+---
+--- 用途：某些章节源的上游偶发取不到正文（封面 / 版权页这类条目常见），
+--- 从第一章开不进去时，用户能在这里换一章；平时也能当跳章入口用。
+---@param want_idx integer|nil 打开目录后定位到哪一章（刚失败的那章）；nil 用当前进度
+function Detail:showToc(want_idx)
+    local book = self.book
+    if not book or storeBackend(book) then
+        Toast:new{ text = _("书城条目请先加入书库"), timeout = 2 }:show()
+        return
+    end
+    local source = bookOwnerSource(book, self.source)
+    if not source then
+        Toast:new{ text = _("数据源不可用"), timeout = 2 }:show()
+        return
+    end
+    local plugin = self.plugin
+    local identity = { source_id = book.source_id, stable_id = book.stable_id, book = book, source = source }
+
+    local function show(toc)
+        if not toc or #toc == 0 then
+            Toast:new{ text = _("目录为空"), timeout = 2 }:show()
+            return
+        end
+        local cur = tonumber(want_idx)
+        if not cur then
+            local pos = require("book.progress_db").get(book.source_id, book.stable_id)
+            cur = pos and tonumber(pos.chapter_idx) or 1
+        end
+        require("reader.chapter_toc").show(toc, cur, function(idx)
+            if not idx then return end
+            self:close()
+            -- 直接开这一章：opts.chapter_idx 会一路传到源的 openBookAsync。
+            if plugin then require("desktop.open").book(plugin, book, nil, { chapter_idx = idx }) end
+        end)
+    end
+
+    -- loadTocAsync 自己就是「先读缓存，没有再拉，拉完立刻缓存」：
+    -- 这里不用再判一次有没有缓存，免得两套缓存判断各说各话。
+    if type(source.loadTocAsync) ~= "function" then
+        Toast:new{ text = _("目录为空"), timeout = 2 }:show()
+        return
+    end
+    local ProgressDialog = require("ui/themes/widgets/progress_dialog")
+    local dlg = ProgressDialog:new{
+        title = _("目录"),
+        text = _("正在获取目录..."),
+        dismissable = false,
+    }
+    dlg:show()
+    source:loadTocAsync(identity, function(t, err)
+        dlg:close()
+        if not t or #t == 0 then
+            Toast:new{ text = err or _("目录为空"), timeout = 3 }:show()
+            return
+        end
+        show(t)
+    end)
+end
+
 --- 选择缓存范围：全本 / 当前进度到结尾 / 当前进度往后 N 章（当前章取本地进度，无进度即第 1 章）。
 --- 源支持段评时多一个开关：同时缓存段评（每句只缓存前 10 条评论，请求频繁有封号风险）。
 function Detail:chooseCacheRange(with_reviews)
@@ -371,6 +431,11 @@ function Detail.actionPlan(book, owner, target)
         tools[#tools + 1] = { id = "scrape", icon = "search", text = _("刮削") }
     end
     local can_read = owner ~= nil and (owner.type == "book" or owner.type == "chapter")
+    -- 「目录」：章节源才有分章目录。从菜单直接跳章，也是某一章取不到正文时的退路
+    -- （封面 / 版权页这类上游条目偶发取不到）。
+    if owner and owner.type == "chapter" and type(owner.loadTocAsync) == "function" then
+        tools[#tools + 1] = { id = "toc", icon = "menu_book", text = _("目录") }
+    end
     -- 章节源能缓存就一直给下载（「已下载」只看当前章起连续，缓存一段后后面仍可能要缓存），
     -- 已离线到 cache 再给清理；整本书源下载与清理互斥；本地原书（path 即文件本身）两者都没有
     local cached = can_read and Store.isCached(book)

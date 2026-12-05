@@ -473,22 +473,56 @@ function Chapter.openAsync(source, identity, book, opts, ops, cb)
                 end
             end
             idx = math.max(1, math.min(#toc, idx or 1))
-            run(function(done)
-                return ensure(identity, toc, idx, ops, done)
-            end, function(path, e)
-                if not path then cb(nil, e); return end
-                path = variant(identity, idx, path)
-                progress(3)
-                local ok, db_err = require("book.store").touch(path, identity, {
-                    chapter_idx = idx,
-                    book = book,
-                })
-                if not ok then
-                    cb(nil, db_err)
+
+            --- 取一章并登记路径；成功后 cb(path)，失败 cb(nil, err)。
+            local function take(target_idx, done)
+                run(function(d)
+                    return ensure(identity, toc, target_idx, ops, d)
+                end, function(path, e)
+                    if not path then done(nil, e); return end
+                    path = variant(identity, target_idx, path)
+                    progress(3)
+                    local ok, db_err = require("book.store").touch(path, identity, {
+                        chapter_idx = target_idx,
+                        book = book,
+                    })
+                    if not ok then
+                        done(nil, db_err)
+                        return
+                    end
+                    progress(4)
+                    done(path)
+                end)
+            end
+
+            --- 这一章取不到（上游没内容 / 超时）：把原因写清楚，再问要不要换一章。
+            --- 直接报错的话，首章取不到这本书就永远打不开了 —— 目录里换一章往往就能读。
+            local function offerAnother(failed_idx, err)
+                if not toc or #toc <= 1 then
+                    cb(nil, err)
                     return
                 end
-                progress(4)
-                cb(path)
+                require("ui.themes.widgets.confirm"):new{
+                    title = _("章节无法打开"),
+                    text = string.format(
+                        _("第 %s 章取不到正文：\n\n%s\n\n可能这一章没有内容（封面、版权页这类条目常见）。\n要选择其他章节吗？"),
+                        tostring(failed_idx), tostring(err or _("未知原因"))),
+                    ok_text = _("选择章节"),
+                    cancel_text = _("取消"),
+                    ok_callback = function()
+                        require("reader.chapter_toc").show(toc, failed_idx, function(pick)
+                            if not pick then cb(nil, err); return end
+                            take(pick, function(path, e2)
+                                if path then cb(path) else cb(nil, e2 or err) end
+                            end)
+                        end)
+                    end,
+                    cancel_callback = function() cb(nil, err) end,
+                }:show()
+            end
+
+            take(idx, function(path, e)
+                if path then cb(path) else offerAnother(idx, e) end
             end)
         end)
     end

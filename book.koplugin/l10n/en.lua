@@ -2769,4 +2769,10 @@ return {
     ["段评下划线长度微调（负数缩短）"] = "Paragraph review underline length (negative shortens)",
     ["位置（负数上移）"] = "Position (negative moves up)",
     ["长度微调（负数缩短）"] = "Length (negative shortens)",
+    ["书城条目请先加入书库"] = "Add store items to your library first",
+    ["正在获取目录..."] = "Fetching table of contents...",
+    ["未知原因"] = "unknown reason",
+    ["章节无法打开"] = "Cannot open chapter",
+    ["选择章节"] = "Choose chapter",
+    ["第 %s 章取不到正文：\n\n%s\n\n可能这一章没有内容（封面、版权页这类条目常见）。\n要选择其他章节吗？"] = "Chapter %s has no content:\n\n%s\n\nThis chapter may have no body text (common for cover or copyright entries).\nChoose another chapter?",
 }

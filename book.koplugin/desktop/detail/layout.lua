@@ -34,6 +34,7 @@ local ACTIONS = {
     restore = "restore",
     delete = "deleteBook",
     volumes = "chooseVolume",
+    toc = "showToc",
     reviews = "showReviews",
 }
 
