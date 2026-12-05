@@ -219,6 +219,13 @@ function ReaderProgress.applyLocalPending(snapshot, prepared)
     if id.chapter_idx then
         if tonumber(row.chapter_idx) ~= tonumber(id.chapter_idx) then return end
         if row.locator == nil and row.chapter_fraction == nil then return end
+        -- 打开这一步 KOReader 已经按该章文件的 .sdr 落在同一位置了；
+        -- 再跳一次是同页翻页，电子墨水屏上看得出来（多一次翻页效果）。
+        -- 已经在目标位置就不动，落点不一致才跳。
+        if not documentMissesPending(snapshot, row) then
+            logger.dbg("book.progress apply local skip: chapter positioned", id.source_id, id.stable_id)
+            return
+        end
         applyPosition(snapshot.ui, row, row.chapter_fraction or 0)
         return
     end
