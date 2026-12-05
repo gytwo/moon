@@ -95,7 +95,10 @@ end
 ---@param identity BookIdentity|nil
 local function choose(ui, source, book, identity)
     -- 同一来源已有条目就替换掉（重新绑定），别的来源保留，实现多源并存。
-    local link = { source_id = source.id, book_id = book.book_id, title = book.title, author = book.author }
+    -- pull_reviews 默认开：关联的动机就是看这本书的段评，先勾上有内容可看；
+    -- 不想看的话，关联菜单里能单独关掉。
+    local link = { source_id = source.id, book_id = book.book_id, title = book.title,
+        author = book.author, pull_reviews = true }
     writeLinks(ui, identity, withLink(ui, identity, link))
     repaint(ui)
     if source:paragraphReviewsEnabled() then
