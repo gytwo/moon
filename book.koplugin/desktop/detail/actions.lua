@@ -39,12 +39,21 @@ end
 function Detail:storePrimary()
     local readable = self:storeReadableBook()
     local tools = {}
+    -- 属主源：只有章节源才有分章目录（zlib / OPDS 这类整本条目不该给「目录」）。
+    local owner = bookOwnerSource(readable or self.book, self.source)
+    local chapter_source = owner ~= nil and owner.type == "chapter"
+        and type(owner.loadTocAsync) == "function"
     -- 只在当前书籍的属主源支持按章缓存时才加上导出按钮。
     -- 书城条目（zlib / opds）的 source_id 指向 store 门面而不是 BookSource，
     -- resolve 不出来会退到当前活跃源，于是「番茄活跃时看 zlib 书」也会冒出导出按钮，
     -- 点下去还会拿番茄的目录去查。这类书直接没有属主源，不出按钮。
     if not storeBackend(self.book) and Cache.supported(readable or self.book, self.source) then
         tools[#tools + 1] = { id = "export_epub", icon = "book", text = _("导出 EPUB") }
+    end
+    -- 「目录」要有真实身份（source_id + stable_id）才拉得到：书城条目入库后才有，
+    -- 再加上必须是章节源（整本条目没有分章目录）。
+    if readable and chapter_source then
+        tools[#tools + 1] = { id = "toc", icon = "menu_book", text = _("目录") }
     end
     if readable then
         local pct = Book.pct(readable)
