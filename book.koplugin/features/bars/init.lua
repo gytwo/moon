@@ -94,43 +94,21 @@ local function savePreference(key, on)
 end
 
 --- 设置系统顶栏开/关（同步 configurable + crengine，与 Aa 菜单一致）。
---- 开着时若页眉高度为 0（子项全关 → setPageHeaderInfo(0)），先开时钟占位再发事件。
+---
+--- 语义：开了「替代系统顶栏」就关掉 crengine 原生页眉（status_line=1），由月读画在屏幕顶部，
+--- 正文让开的空间由顶部页边距提供 —— 原生页眉不再被画出来，也就没有「没盖住那一帧」的残留。
+--- 没开替代时交回原生页眉（status_line=0），月读不画。
 ---@param ui table ReaderUI
----@param enabled boolean
-function Bars.setSystemTop(ui, enabled)
+---@param _enabled boolean 顶栏偏好；不影响原生页眉的开关，只看替代开关
+function Bars.setSystemTop(ui, _enabled)
     if not ui.rolling or not ui.document then
         return
     end
     local doc = ui.document
     local config = doc.configurable
-    -- 顶栏透明时不用 CRE 原生页眉（它画进页面位图，没法透明），占位改由顶部页边距预留。
-    enabled = enabled and not Layout.transparent("top")
-    local next_val = enabled and 0 or 1
-    local height_ok = not enabled
-        or (type(doc.getHeaderHeight) == "function" and doc:getHeaderHeight() > 0)
-    if config.status_line == next_val and height_ok then
+    local next_val = Layout.replace("top") and 1 or 0
+    if config.status_line == next_val then
         return
-    end
-    local cre = doc._document
-    local settings = require("utils.settings").get("features.bars")
-    if enabled and not height_ok then
-        -- 改的是 KOReader 全局设置：记下原值，关顶栏时还原，免得关 bars 后 CREngine 自带页眉时钟莫名开着。
-        if settings.cre_header_clock_prev == nil then
-            settings.cre_header_clock_prev = G_reader_settings:readSetting("cre_header_clock") or false
-            require("utils.settings").save("features.bars", settings)
-        end
-        if cre and type(cre.setIntProperty) == "function" then
-            cre:setIntProperty("window.status.clock", 1)
-        end
-        G_reader_settings:saveSetting("cre_header_clock", 1)
-    elseif not enabled and settings.cre_header_clock_prev ~= nil then
-        local prev = settings.cre_header_clock_prev
-        G_reader_settings:saveSetting("cre_header_clock", prev or nil)
-        if cre and type(cre.setIntProperty) == "function" then
-            cre:setIntProperty("window.status.clock", prev == 1 and 1 or 0)
-        end
-        settings.cre_header_clock_prev = nil
-        require("utils.settings").save("features.bars", settings)
     end
     local Event = require("ui/event")
     ui:handleEvent(Event:new("ConfigChange", "status_line", next_val))
@@ -204,7 +182,9 @@ function Bars.injectStatusLine(doc_settings, document)
     if type(document.setStatusLineProp) ~= "function" then
         return
     end
-    doc_settings:saveSetting("copt_status_line", Bars.topBarPreference() and not Layout.transparent("top") and 0 or 1)
+    -- 开了替代：关掉原生页眉（1），由月读画顶栏、自己留顶部边距；
+    -- 没开替代：交给原生页眉（0），月读不画也不留边距。
+    doc_settings:saveSetting("copt_status_line", Layout.replace("top") and 1 or 0)
     Bars.hookTopMargin(document)
     document._book_bars_top_reserve = Bars.topReserve()
 end
@@ -227,6 +207,7 @@ end
 ---@return number
 function Bars.topReserve()
     if Bars.topBarPreference() and Layout.replace("top") then
+        -- 原生页眉已经关掉，顶栏要占的空间全由这里给：透明层 + 栏高 + 上边距。
         return Screen:scaleBySize(Layout.TRANSPARENT_TOP_HEIGHT)
             + Screen:scaleBySize(Layout.topHeight() + Layout.topMargin())
     end
@@ -307,10 +288,8 @@ function Bars.topVisible(ui)
     if not ui.document or not ui.rolling then
         return false
     end
-    if Layout.transparent("top") then
-        return Bars.topBarPreference()
-    end
-    return ui.document:getHeaderHeight() > 0
+    -- 开了替代才由月读画（此时原生页眉是关的）；没开替代就交给原生页眉自己画。
+    return Bars.topBarPreference() and Layout.replace("top")
 end
 
 --- 底栏 overlay 是否应绘制（系统 ReaderFooter 开）。
@@ -346,8 +325,9 @@ end
 ---@return number header_h
 ---@return table rect
 local function topRect(ui, x, y)
-    local header_h = Layout.transparent("top") and Screen:scaleBySize(Layout.TRANSPARENT_TOP_HEIGHT)
-        or ui.document:getHeaderHeight()
+    -- 原生页眉已经关闭，不再问 getHeaderHeight()：高度全部由月读自己决定。
+    -- 透明层（TRANSPARENT_TOP_HEIGHT）是栏与屏幕顶之间的留白。
+    local header_h = Screen:scaleBySize(Layout.TRANSPARENT_TOP_HEIGHT)
     -- ReaderView.state.offset 属于文档可视区，不是状态栏几何，不能混进来。
     return header_h, Geom:new{
         x = x,
