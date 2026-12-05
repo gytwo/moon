@@ -516,51 +516,33 @@ function Catalog.listBooks(source_id, opts)
         where = where .. " AND b.source_id=?"
         args[#args + 1] = opts.source_id
     end
-    -- 本地源的书走 book_terms 多值表：目录名、内嵌元数据、用户手改三层的分类 / 系列 /
-    -- 作者都可能不止一个，一本书能同时属于「玄幻」「都市」，精确等值比不了。
-    -- 在线源只有一个来源（自己的书架同步），单列就是全部，仍按精确匹配。
+    -- 一律走 book_terms 多值表：一本书的分类 / 系列 / 作者都可能不止一个
+    -- （本地源按目录结构、在线聚合源按平台 + 多个标签、微信按书架分组写入）。
+    -- 只拿单列做等值匹配时，`category='传统玄幻,玄幻'` 的书点「玄幻」筛不到，
+    -- 而计数走的是多值表会算进去 —— 出现「显示 2 本、点进去 0 本」。
     local TermsDB = require("book.terms_db")
-    local use_terms = source_id == "local"
-    if opts.uncategorized then
-        where = where .. (use_terms and (" AND " .. TermsDB.notExistsClause("category", "b"))
-            or " AND (b.category IS NULL OR b.category='')")
-    elseif opts.category then
-        -- 分类可以是数组（多选）或单串（分组页签点进来）。
-        if use_terms then
-            local clause = type(opts.category) == "table"
-                and TermsDB.existsAnyClause("category", opts.category, "b", args)
-                or TermsDB.existsClause("category", opts.category, "b", args)
-            if clause then where = where .. " AND " .. clause end
-        elseif type(opts.category) == "table" then
-            local slots = {}
-            for _idx, v in ipairs(opts.category) do slots[#slots + 1] = "?"; args[#args + 1] = v end
-            if #slots > 0 then
-                where = where .. " AND b.category IN (" .. table.concat(slots, ",") .. ")"
-            end
-        elseif opts.category ~= "" then
-            where = where .. " AND b.category=?"
-            args[#args + 1] = opts.category
+    -- 分类 / 系列 / 作者都按多值表匹配；值可以是数组（多选）或单串（分组页签点进来）。
+    ---@param kind "category"|"series"|"author"
+    ---@param value any
+    local function termClause(kind, value)
+        if type(value) == "table" then
+            return TermsDB.existsAnyClause(kind, value, "b", args)
         end
+        if value ~= "" then return TermsDB.existsClause(kind, value, "b", args) end
+        return nil
+    end
+
+    if opts.uncategorized then
+        where = where .. " AND " .. TermsDB.notExistsClause("category", "b")
+    elseif opts.category then
+        local clause = termClause("category", opts.category)
+        if clause then where = where .. " AND " .. clause end
     end
     if opts.unseries then
-        where = where .. (use_terms and (" AND " .. TermsDB.notExistsClause("series", "b"))
-            or " AND (b.series IS NULL OR b.series='')")
+        where = where .. " AND " .. TermsDB.notExistsClause("series", "b")
     elseif opts.series then
-        if use_terms then
-            local clause = type(opts.series) == "table"
-                and TermsDB.existsAnyClause("series", opts.series, "b", args)
-                or TermsDB.existsClause("series", opts.series, "b", args)
-            if clause then where = where .. " AND " .. clause end
-        elseif type(opts.series) == "table" then
-            local slots = {}
-            for _idx, v in ipairs(opts.series) do slots[#slots + 1] = "?"; args[#args + 1] = v end
-            if #slots > 0 then
-                where = where .. " AND b.series IN (" .. table.concat(slots, ",") .. ")"
-            end
-        elseif opts.series ~= "" then
-            where = where .. " AND b.series=?"
-            args[#args + 1] = opts.series
-        end
+        local clause = termClause("series", opts.series)
+        if clause then where = where .. " AND " .. clause end
     end
     if type(opts.dir) == "string" and opts.dir ~= "" then
         -- 只取该目录下直接放的书；substr 按字符计，前缀长度也要按字符数。
@@ -579,27 +561,12 @@ function Catalog.listBooks(source_id, opts)
         end
     end
     if opts.unauthor then
-        where = where .. (use_terms and (" AND " .. TermsDB.notExistsClause("author", "b"))
-            or " AND (b.authors IS NULL OR b.authors='')")
+        where = where .. " AND " .. TermsDB.notExistsClause("author", "b")
     elseif opts.author and opts.author ~= "" then
-        -- 和分类 / 系列一致：数组是多选，单串是分组页签点进来的一种情况。
-        -- 一本书可以有多个作者，book_terms 里按 author 一词一行存，所以多选走 existsAnyClause。
+        -- 一本书可以有多个作者，book_terms 里按 author 一词一行存。
         -- 注意上头的 ~= ""：调用方没有作者过滤时会传空串，Lua 里空串是 truthy。
-        if use_terms then
-            local clause = type(opts.author) == "table"
-                and TermsDB.existsAnyClause("author", opts.author, "b", args)
-                or TermsDB.existsClause("author", opts.author, "b", args)
-            if clause then where = where .. " AND " .. clause end
-        elseif type(opts.author) == "table" then
-            local slots = {}
-            for _idx, v in ipairs(opts.author) do slots[#slots + 1] = "?"; args[#args + 1] = v end
-            if #slots > 0 then
-                where = where .. " AND b.authors IN (" .. table.concat(slots, ",") .. ")"
-            end
-        elseif opts.author ~= "" then
-            where = where .. " AND b.authors=?"
-            args[#args + 1] = opts.author
-        end
+        local clause = termClause("author", opts.author)
+        if clause then where = where .. " AND " .. clause end
     end
     if opts.search and opts.search ~= "" then
         where = where .. [[ AND (b.title LIKE ? ESCAPE '\' OR b.authors LIKE ? ESCAPE '\' OR b.stable_id LIKE ? ESCAPE '\')]]
@@ -854,12 +821,10 @@ end
 function Catalog.groupCountsAsync(source_id, column, cb, with_covers)
     return deferScoped(source_id, cb, function(scope)
         local BookDB = require("book.books_db")
-        -- 本地源走 book_terms（一本书的分类 / 系列 / 作者都可能是多个值，按单值列
-        -- GROUP BY 会把「玄幻；都市」当成一个桶）。在线源只有一个来源，单列就够。
-        local rows
-        if source_id == "local" then
-            rows = require("book.terms_db").countsBy(column, scope)
-        end
+        -- 一律走 book_terms：一本书的分类 / 系列 / 作者都可能是多个值（本地源按目录结构、
+        -- 在线聚合源按平台 + 多个标签写入），按单值列 GROUP BY 会把「传统玄幻,玄幻」
+        -- 当成一个桶。TermsDB.countsBy 是 JOIN books 查的，没有术语行的书它会补空桶。
+        local rows = require("book.terms_db").countsBy(column, scope)
         if not rows then rows = BookDB.countsBy(column, scope) end
         if with_covers then
             local samples = BookDB.samplesBy(column, scope, 3)
@@ -872,17 +837,14 @@ function Catalog.groupCountsAsync(source_id, column, cb, with_covers)
 end
 
 --- 一列的分组计数（同步版）。已解析好 scope 时用，避免为了下拉再走一遍 deferScoped。
---- 本地源走 book_terms（一本书的分类 / 系列可能是多个值）；其它源按单值列 GROUP BY。
+--- 一律走 book_terms（一本书的分类 / 系列可能是多个值）；没有术语行时退回单值列。
 ---@param scope string|string[]
 ---@param column "authors"|"series"|"category"
 ---@return table[]|nil 行带 [column] 与 count
 function Catalog.groupCounts(scope, column)
     if not validScope(scope) then return nil end
-    local only = type(scope) == "table" and scope[1] or scope
-    if type(scope) == "table" and #scope > 1 then only = nil end
-    if only == "local" then
-        return require("book.terms_db").countsBy(column, scope)
-    end
+    local rows = require("book.terms_db").countsBy(column, scope)
+    if rows then return rows end
     return require("book.books_db").countsBy(column, scope)
 end
 

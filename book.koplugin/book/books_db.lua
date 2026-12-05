@@ -273,39 +273,67 @@ end
 --- 插入或更新 books 行（本地可信写入：扫盘/本地登记），标脏待上传。
 ---@param row table
 ---@return boolean
+--- 把 books 表当前的单值列（authors / series / category）拆成多值写进 book_terms，
+--- 固定 origin = "embedded"。
+---
+--- 为什么在写库之后重新读一遍，而不是直接用 row 里的值：upsertRemote 的 SQL 有自己的
+--- 合并语义（本地脏行保留、category_authoritative 才允许清空、空值不覆盖旧值），
+--- 直接拿 row 会写出和表里不一致的术语。以表里的最终值为准才自洽。
+---
+--- setTerms 只删同 origin 的旧行，不会碰本地源按目录结构写的 "folder" 行和用户改的 "user" 行。
+---@param source_id string
+---@param stable_id string
+local function syncTerms(source_id, stable_id)
+    if not source_id or not stable_id then return end
+    local row = BookDB.get(source_id, stable_id)
+    if type(row) ~= "table" then return end
+    local TermsDB = require("book.terms_db")
+    -- authors 列是复数，术语表里叫 author。
+    TermsDB.setTermsFromString(source_id, stable_id, "author", row.authors, "embedded")
+    TermsDB.setTermsFromString(source_id, stable_id, "series", row.series, "embedded")
+    TermsDB.setTermsFromString(source_id, stable_id, "category", row.category, "embedded")
+end
+
 function BookDB.upsert(row)
     local source_id = row.source_id
     local stable_id = row.stable_id
     local now = tonumber(row.inserted_at) or os.time()
-    return DB.exec(
-        [[INSERT INTO books (
-            source_id, stable_id, md5, title, authors,
-            category, series, intro, cover, inserted_at, path, deleted, sync_status
-          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,0)
-          ON CONFLICT(source_id, stable_id) DO UPDATE SET
-            md5=COALESCE(excluded.md5, books.md5),
-            title=COALESCE(NULLIF(excluded.title, ''), books.title),
-            authors=COALESCE(NULLIF(excluded.authors, ''), books.authors),
-            category=excluded.category,
-            series=excluded.series,
-            intro=COALESCE(NULLIF(excluded.intro, ''), books.intro),
-            cover=COALESCE(NULLIF(excluded.cover, ''), books.cover),
-            path=COALESCE(excluded.path, books.path),
-            inserted_at=CASE WHEN books.inserted_at=0 THEN excluded.inserted_at ELSE books.inserted_at END,
-            deleted=0,
-            sync_status=0;]],
-        source_id,
-        stable_id,
-        row.md5,
-        row.title,
-        row.authors,
-        row.category,
-        row.series,
-        row.intro,
-        row.cover,
-        now,
-        row.path
-    ) ~= nil and BookDB.setMeta(row, true)
+    local ok = DB.transaction(function()
+        local inserted = DB.exec(
+            [[INSERT INTO books (
+                source_id, stable_id, md5, title, authors,
+                category, series, intro, cover, inserted_at, path, deleted, sync_status
+              ) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,0)
+              ON CONFLICT(source_id, stable_id) DO UPDATE SET
+                md5=COALESCE(excluded.md5, books.md5),
+                title=COALESCE(NULLIF(excluded.title, ''), books.title),
+                authors=COALESCE(NULLIF(excluded.authors, ''), books.authors),
+                category=excluded.category,
+                series=excluded.series,
+                intro=COALESCE(NULLIF(excluded.intro, ''), books.intro),
+                cover=COALESCE(NULLIF(excluded.cover, ''), books.cover),
+                path=COALESCE(excluded.path, books.path),
+                inserted_at=CASE WHEN books.inserted_at=0 THEN excluded.inserted_at ELSE books.inserted_at END,
+                deleted=0,
+                sync_status=0;]],
+            source_id,
+            stable_id,
+            row.md5,
+            row.title,
+            row.authors,
+            row.category,
+            row.series,
+            row.intro,
+            row.cover,
+            now,
+            row.path
+        )
+        if inserted == nil then return false end
+        -- 分类 / 系列 / 作者同步成多值：筛选读的是 book_terms。
+        syncTerms(source_id, stable_id)
+        return true
+    end) == true
+    return ok and BookDB.setMeta(row, true)
 end
 
 --- 秒级时间戳；毫秒值（> 1e11）折成秒，无效为 0。
@@ -335,47 +363,54 @@ function BookDB.upsertRemote(row, overwrite, dated)
     -- 源给了加入时间才算权威；行里没带日期的仍走「只在 0 时补写」。
     local authored = dated == true and row.inserted_at ~= nil
     local now = deleted == 0 and (tonumber(row.inserted_at) or os.time()) or 0
-    return DB.exec(
-        [[INSERT INTO books (
-            source_id, stable_id, md5, title, authors, category,
-            series, intro, cover, inserted_at, path, deleted, sync_status, read_at
-          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?)
-          ON CONFLICT(source_id, stable_id) DO UPDATE SET
-            md5=COALESCE(excluded.md5, books.md5),
-            title=CASE WHEN books.sync_status=0
-                THEN books.title ELSE COALESCE(NULLIF(excluded.title, ''), books.title) END,
-            authors=CASE WHEN books.sync_status=0
-                THEN books.authors ELSE COALESCE(NULLIF(excluded.authors, ''), books.authors) END,
-            category=CASE
-                WHEN books.sync_status=0 THEN books.category
-                WHEN ?=1 THEN NULLIF(excluded.category, '')
-                ELSE COALESCE(NULLIF(excluded.category, ''), books.category) END,
-            series=CASE WHEN books.sync_status=0
-                THEN books.series ELSE COALESCE(NULLIF(excluded.series, ''), books.series) END,
-            intro=CASE WHEN books.sync_status=0
-                THEN books.intro ELSE COALESCE(NULLIF(excluded.intro, ''), books.intro) END,
-            cover=COALESCE(NULLIF(excluded.cover, ''), books.cover),
-            path=COALESCE(excluded.path, books.path),
-            read_at=MAX(books.read_at, excluded.read_at),
-            inserted_at=CASE
-                WHEN excluded.deleted=0 AND (?=1 OR books.inserted_at=0)
-                    THEN excluded.inserted_at
-                ELSE books.inserted_at END,
-            deleted=CASE
-                WHEN books.sync_status=0 THEN books.deleted
-                WHEN ?=1 THEN excluded.deleted
-                ELSE books.deleted END,
-            sync_status=CASE
-                WHEN books.sync_status=0 THEN 0
-                WHEN ?=1 THEN 1
-                ELSE books.sync_status END;]],
-        source_id, stable_id, row.md5, row.title, row.authors,
-        row.category, row.series, row.intro, row.cover, now, row.path,
-        deleted, readAt(row.read_at),
-        row.category_authoritative and 1 or 0,
-        authored and 1 or 0,
-        has_membership and 1 or 0, has_membership and 1 or 0
-    ) ~= nil and BookDB.setMeta(row, overwrite)
+    local ok = DB.transaction(function()
+        local written = DB.exec(
+            [[INSERT INTO books (
+                source_id, stable_id, md5, title, authors, category,
+                series, intro, cover, inserted_at, path, deleted, sync_status, read_at
+              ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?)
+              ON CONFLICT(source_id, stable_id) DO UPDATE SET
+                md5=COALESCE(excluded.md5, books.md5),
+                title=CASE WHEN books.sync_status=0
+                    THEN books.title ELSE COALESCE(NULLIF(excluded.title, ''), books.title) END,
+                authors=CASE WHEN books.sync_status=0
+                    THEN books.authors ELSE COALESCE(NULLIF(excluded.authors, ''), books.authors) END,
+                category=CASE
+                    WHEN books.sync_status=0 THEN books.category
+                    WHEN ?=1 THEN NULLIF(excluded.category, '')
+                    ELSE COALESCE(NULLIF(excluded.category, ''), books.category) END,
+                series=CASE WHEN books.sync_status=0
+                    THEN books.series ELSE COALESCE(NULLIF(excluded.series, ''), books.series) END,
+                intro=CASE WHEN books.sync_status=0
+                    THEN books.intro ELSE COALESCE(NULLIF(excluded.intro, ''), books.intro) END,
+                cover=COALESCE(NULLIF(excluded.cover, ''), books.cover),
+                path=COALESCE(excluded.path, books.path),
+                read_at=MAX(books.read_at, excluded.read_at),
+                inserted_at=CASE
+                    WHEN excluded.deleted=0 AND (?=1 OR books.inserted_at=0)
+                        THEN excluded.inserted_at
+                    ELSE books.inserted_at END,
+                deleted=CASE
+                    WHEN books.sync_status=0 THEN books.deleted
+                    WHEN ?=1 THEN excluded.deleted
+                    ELSE books.deleted END,
+                sync_status=CASE
+                    WHEN books.sync_status=0 THEN 0
+                    WHEN ?=1 THEN 1
+                    ELSE books.sync_status END;]],
+            source_id, stable_id, row.md5, row.title, row.authors,
+            row.category, row.series, row.intro, row.cover, now, row.path,
+            deleted, readAt(row.read_at),
+            row.category_authoritative and 1 or 0,
+            authored and 1 or 0,
+            has_membership and 1 or 0, has_membership and 1 or 0
+        )
+        if written == nil then return false end
+        -- 微信这类源的书架分组写在 category 列上；同步一份多值，筛选才看得到。
+        syncTerms(source_id, stable_id)
+        return true
+    end) == true
+    return ok and BookDB.setMeta(row, overwrite)
 end
 
 --- 一个事务写入一批远端行（逐行语义同 upsertRemote）；任一行失败整批回滚。
@@ -1044,14 +1079,17 @@ function BookDB.countsBy(column, source_id)
 end
 
 --- 某个分组下的全部在架书身份（批量选择用）。隐藏和软删不进；空值分组传 ""。
---- 本地源走 book_terms（一本书可能同时属于多个分组），其它源按单值列。
+--- 一律走 book_terms：一本书的分类 / 系列 / 作者都可能是多个值（本地源按目录结构、
+--- 在线聚合源按平台 + 多个标签写入），按单值列匹配会漏掉「传统玄幻,玄幻」这类书。
+--- book_terms 里没有行的书由 notExistsClause 归到空分组。
 ---@param column "category"|"series"|"authors"
 ---@param source_id string|string[]
 ---@param value string 分组值，空串表示「无该维度」
 ---@return { source_id: string, stable_id: string }[]
 function BookDB.membersOf(column, source_id, value)
-    local use_terms = source_id == "local"
-        or (type(source_id) == "table" and #source_id == 1 and source_id[1] == "local")
+    -- 所有源都走多值表。在线源也把标签写成多值（书山按平台写系列、按 tags 写分类），
+    -- 单值列匹配不到其中任意一个值。
+    local use_terms = true
     local cond, targs
     if use_terms then
         local TermsDB = require("book.terms_db")
