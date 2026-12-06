@@ -333,6 +333,19 @@ local function withinFromFraction(fraction, count, idx)
     end
 end
 
+--- 标题是否已经自带章序号（「第1章 …」「第 12 节 …」这类）。
+---
+--- 目录标题绝大多数是这个写法，再在外面拼一个「第 N 章」就重复了。
+--- 只认开头：「第一章」、「第12章」、「第 3 回」都算。
+---@param title string
+---@return boolean
+local function hasChapterPrefix(title)
+    if type(title) ~= "string" or title == "" then return false end
+    local head = Text.trim(title)
+    -- 中文数字或阿拉伯数字，后面跟 章 / 节 / 回 / 话
+    return head:find("^第%s*[0-9零一二三四五六七八九十百千两]+%s*[章节回话]") ~= nil
+end
+
 --- 冲突弹窗用的可读进度标签（按章书优先章序号，整书优先页码，最后才用全书比例）。
 ---@param pos ProgressPosition|nil
 ---@param id BookIdentity
@@ -364,11 +377,14 @@ local function conflictLabel(pos, id, snapshot)
                 within = withinFromFraction(pos.fraction, count, idx)
             end
             local within_pct = within and math.floor(within * 100 + 0.5) or nil
+            -- 标题自己带「第N章」就不再拼序号（目录多数是这种写法，拼了会变成
+            -- 「第 1 章 · 第1章 版权信息」）；不带序号的老格式才补上。
+            local prefix = hasChapterPrefix(title) and "" or T(_("第 %1 章 · "), idx)
             if title ~= "" and within_pct then
-                return T(_("第 %1 章 · %2 · 章内 %3%"), idx, title, within_pct)
+                return prefix .. T(_("%1 · 章内 %2%"), title, within_pct)
             end
             if title ~= "" then
-                return T(_("第 %1 章 · %2"), idx, title)
+                return prefix .. title
             end
             if within_pct then
                 return T(_("第 %1 章 · 章内 %2%"), idx, within_pct)
@@ -385,8 +401,9 @@ local function conflictLabel(pos, id, snapshot)
     local idx = tonumber(pos.chapter_idx)
     local titled = type(pos.chapter_title) == "string" and Text.trim(pos.chapter_title) or ""
     if idx and idx > 0 and (tonumber(pos.fraction) or 0) == 0 and (titled ~= "" or displayOffset(pos)) then
+        -- 同 conflictLabel：标题自带「第N章」就不再拼序号。
         if titled ~= "" then
-            return T(_("第 %1 章 · %2"), idx, titled)
+            return hasChapterPrefix(titled) and titled or T(_("第 %1 章 · %2"), idx, titled)
         end
         return T(_("第 %1 章"), idx)
     end
