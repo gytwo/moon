@@ -32,6 +32,10 @@ local DISPATCHER_ACTIONS = {
     { id = "reviews_link",     title = _("月读：关联书源"),     reader = true },
     { id = "ai_report",        title = _("月读：读书报告"),     reader = true },
     { id = "ai_ask",           title = _("月读：问书"),         reader = true },
+    { id = "typeset",          title = _("月读：排版"),         reader = true },
+    { id = "bilingual",        title = _("月读：翻译"),         reader = true },
+    { id = "underline",        title = _("月读：正文横线"),     reader = true },
+    { id = "cache",            title = _("月读：缓存"),         reader = true },
 }
 
 --- 注册所有月读快捷面板动作为系统动作。
