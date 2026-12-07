@@ -249,7 +249,7 @@ Chapter.render = render
 --- 把章节正文落盘，先写 .part 再 rename，避免读到半截文件。
 ---@param path string 目标章节文件路径
 ---@param payload ChapterContentPayload|string|nil 源交来的正文
----@param cb fun(path: string|nil, err: string|nil) 成功回传落盘路径
+---@param cb fun(path: string|nil, err: string|nil, meta: table|nil) 成功回传落盘路径
 ---@return { cancel: fun() }|nil
 local function write(path, payload, cb, opts)
     -- 源已把章节落成自己的文件（漫画 CBZ），原样登记
@@ -362,7 +362,7 @@ end
 ---@param toc BookChapter[] 完整目录
 ---@param idx number 章节序号，必须落在 toc 范围内
 ---@param ops table 至少含 fetchContent，可选 persist_book
----@param cb fun(path: string|nil, err: string|nil)
+---@param cb fun(path: string|nil, err: string|nil, meta: table|nil)
 ---@return { cancel: fun() }|nil
 local function ensure(identity, toc, idx, ops, cb)
     local path = Paths.chapterPath(identity.stable_id, idx, identity.source_id)
@@ -404,7 +404,7 @@ end
 ---@param path string
 ---@param idx number
 ---@param is_cancelled fun(): boolean
----@param cb fun(path: string|nil, err: string|nil)
+---@param cb fun(path: string|nil, err: string|nil, meta: table|nil)
 local function deliverLocalHit(identity, path, idx, is_cancelled, cb)
     path = variant(identity, idx, path)
     local touched, touch_err = require("book.store").touch(path, identity, {
@@ -421,7 +421,7 @@ end
 ---@param book Book
 ---@param opts table|nil
 ---@param ops { loadToc: ChapterLoadToc, fetchContent: ChapterFetchContent, progress: fun(step: integer)|nil, book_title?: string }
----@param cb fun(path: string|nil, err: string|nil)
+---@param cb fun(path: string|nil, err: string|nil, meta: table|nil)
 ---@return { cancel: fun() }
 function Chapter.openAsync(source, identity, book, opts, ops, cb)
     opts = opts or {}
@@ -473,22 +473,67 @@ function Chapter.openAsync(source, identity, book, opts, ops, cb)
                 end
             end
             idx = math.max(1, math.min(#toc, idx or 1))
-            run(function(done)
-                return ensure(identity, toc, idx, ops, done)
-            end, function(path, e)
-                if not path then cb(nil, e); return end
-                path = variant(identity, idx, path)
-                progress(3)
-                local ok, db_err = require("book.store").touch(path, identity, {
-                    chapter_idx = idx,
-                    book = book,
-                })
-                if not ok then
-                    cb(nil, db_err)
+
+            --- 取一章并登记路径；成功后 cb(path)，失败 cb(nil, err)。
+            local function take(target_idx, done)
+                run(function(d)
+                    return ensure(identity, toc, target_idx, ops, d)
+                end, function(path, e)
+                    if not path then done(nil, e); return end
+                    path = variant(identity, target_idx, path)
+                    progress(3)
+                    local ok, db_err = require("book.store").touch(path, identity, {
+                        chapter_idx = target_idx,
+                        book = book,
+                    })
+                    if not ok then
+                        done(nil, db_err)
+                        return
+                    end
+                    progress(4)
+                    done(path)
+                end)
+            end
+
+            --- 这一章取不到（上游没内容 / 超时）：把原因写清楚，再问要不要换一章。
+            --- 直接报错的话，首章取不到这本书就永远打不开了 —— 目录里换一章往往就能读。
+            --- 原因写在确认框里，所以回调带 silent，让上层不再叠一个 Toast。
+            ---
+            --- 换过去的那一章也失败就再问一次，不静默结束。这是**回调链**上的「再问一次」，
+            --- 不是函数递归进栈：每一轮都要等用户点确认 / 选章才会走到下一步，
+            --- 用户不操作就一直停着，不会自己在后台循环。
+            local offerAnother
+            function offerAnother(failed_idx, err)
+                if not toc or #toc <= 1 then
+                    cb(nil, err)
                     return
                 end
-                progress(4)
-                cb(path)
+                require("ui.themes.widgets.confirm"):new{
+                    title = _("章节无法打开"),
+                    text = string.format(
+                        _("第 %s 章取不到正文：\n\n%s\n\n可能这一章没有内容（封面、版权页这类条目常见）。\n要选择其他章节吗？"),
+                        tostring(failed_idx), tostring(err or _("未知原因"))),
+                    ok_text = _("选择章节"),
+                    cancel_text = _("取消"),
+                    ok_callback = function()
+                        require("reader.chapter_toc").show(toc, failed_idx, function(pick)
+                            if not pick then cb(nil, err, { silent = true }); return end
+                            take(pick, function(path, e2)
+                                if path then
+                                    cb(path)
+                                else
+                                    -- 换的这章也打不开：把它的原因再摆一次，让用户继续换。
+                                    offerAnother(pick, e2 or err)
+                                end
+                            end)
+                        end)
+                    end,
+                    cancel_callback = function() cb(nil, err, { silent = true }) end,
+                }:show()
+            end
+
+            take(idx, function(path, e)
+                if path then cb(path) else offerAnother(idx, e) end
             end)
         end)
     end
@@ -519,7 +564,7 @@ end
 ---   fetchContent: ChapterFetchContent,
 ---   progress: fun(step: number)|nil,
 --- }
----@param cb fun(path: string|nil, err: string|nil)
+---@param cb fun(path: string|nil, err: string|nil, meta: table|nil)
 ---@return { cancel: fun() }
 function Chapter.openWithUi(source, identity, book, opts, ops, cb)
     opts = opts or {}
@@ -558,6 +603,19 @@ function Chapter.openWithUi(source, identity, book, opts, ops, cb)
         local task_report, task_finish
         local last_step
         local title = book and book.title or identity.stable_id
+        -- 进度框的说明行。源能说清「这一章从哪取」时把来源带上：
+        -- 换源重载之后用户才知道这次是从另一边取的。
+        -- 只问正文那一半（originLabel 第二参数），段评源跟切章无关。
+        local preparing = _("正在准备章节…")
+        do
+            local src = identity and identity.source
+            if src and type(src.originLabel) == "function" then
+                local ok, label = pcall(src.originLabel, src, identity, true)
+                if ok and type(label) == "string" and label ~= "" then
+                    preparing = require("ffi/util").template(_("正在准备章节（%1）…"), label)
+                end
+            end
+        end
         local function release(path, err, meta)
             if released or cancelled then return end
             released = true
@@ -588,7 +646,7 @@ function Chapter.openWithUi(source, identity, book, opts, ops, cb)
                 run = function(report, done)
                     task_report = report
                     task_finish = done
-                    report(_("正在准备章节…"), last_step, last_step and 4 or nil)
+                    report(preparing, last_step, last_step and 4 or nil)
                     return { cancel = function()
                         cancelled = true
                         if job and job.cancel then job.cancel() end
@@ -626,13 +684,13 @@ function Chapter.openWithUi(source, identity, book, opts, ops, cb)
             end,
         }
         dialog:show()
-        dialog:set(_("正在准备章节…"))
+        dialog:set(preparing)
         ops.progress = function(step)
             last_step = step
-            if dialog then dialog:set(_("正在准备章节…"), step * 25) end
-            if task_report then task_report(_("正在准备章节…"), step, 4) end
+            if dialog then dialog:set(preparing, step * 25) end
+            if task_report then task_report(preparing, step, 4) end
         end
-        job = Chapter.openAsync(source, identity, book, opts, ops, function(path, err)
+        job = Chapter.openAsync(source, identity, book, opts, ops, function(path, err, meta)
             closeDialog()
             require("ui/uimanager"):nextTick(require("ui.guard").wrap("chapter callback", function()
                 if cancelled then return end
@@ -640,7 +698,8 @@ function Chapter.openWithUi(source, identity, book, opts, ops, cb)
                     settleBackground(path ~= nil, err)
                     return
                 end
-                cb(path, err)
+                -- meta 透传给桌面：silent 表示源已经弹过自己的确认框，别再叠 Toast。
+                cb(path, err, meta)
             end))
         end)
     end))

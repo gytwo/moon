@@ -48,6 +48,152 @@ local T = require("ffi/util").template
 -- 列表书行的目标高度（逻辑像素）：768×1024 一页约 6 行。
 local LIST_ROW_H = 120
 
+--- 选择模式直接借用 KOReader 原生的那一套：FileManager.selected_files 非 nil 即处于
+--- 选择模式，键是文件的绝对路径。好处是云端书库这类插件执行完批量操作会自己
+--- onToggleSelectMode 退出，手势里也能直接切进来，不用月读再维护一份状态。
+---
+--- 原生那个函数不发任何事件，所以这里 hook 一次：不管谁调的（月读按钮、别的插件、
+--- 手势），切换后都让书库重画一次，图标和勾选状态立刻跟上。
+local function hookSelectMode()
+    local FM = require("apps/filemanager/filemanager")
+    if not FM or FM._book_select_hooked then return end
+    local orig = FM.onToggleSelectMode
+    if type(orig) ~= "function" then return end
+    -- 标记放在确认 orig 可用之后再设，否则一次失败就永久挂不上。
+    FM._book_select_hooked = true
+    FM.onToggleSelectMode = function(self, ...)
+        local ok = orig(self, ...)
+        -- 通知当前打开的月读桌面重画内容区。
+        local UIManager = require("ui/uimanager")
+        UIManager:nextTick(function()
+            local stack = UIManager._window_stack or {}
+            for _idx, w in ipairs(stack) do
+                local d = w.widget
+                if type(d) == "table" and d.book_window and not d.closed then
+                    d:updateView("content")
+                    break
+                end
+            end
+        end)
+        return ok
+    end
+end
+
+--- 让底下的 FM 真正切到月读当前浏览的目录。
+--- FM 平时停在 ko-empty（启动时不列整个书库的优化），它自己的 item_table 是空的，
+--- KOReader 的 Plus 菜单里「新建文件夹 / 选择文件夹内所有文件 / 粘贴」全按这套走，
+--- 所以只改 file_chooser.path 没用，得让 item_table 也对应上。
+--- 不用 fm:showFiles：那会把文件管理器整个重画并顶到月读桌面前面（表现为直接退出桌面）。
+--- genItemTableFromPath 只生成列表数据，不碰界面。
+---@param dir string
+---@return boolean ok
+local function syncFileManagerTo(dir)
+    if type(dir) ~= "string" or dir == "" then return false end
+    local FM = require("apps/filemanager/filemanager")
+    local fm = FM and FM.instance
+    local chooser = fm and fm.file_chooser
+    if not chooser then return false end
+    if chooser.path == dir and chooser.item_table and #chooser.item_table > 0 then
+        return true
+    end
+    if type(chooser.genItemTableFromPath) ~= "function" then
+        chooser.path = dir
+        return false
+    end
+    local ok, table_new = pcall(chooser.genItemTableFromPath, chooser, dir)
+    if not ok or type(table_new) ~= "table" then
+        require("utils.log").warn("book.sync fm failed", table_new)
+        chooser.path = dir
+        return false
+    end
+    chooser.path = dir
+    chooser.item_table = table_new
+    return true
+end
+
+--- 记下当前打开的书库实例：hook 里要用它的当前目录。
+local active_library
+
+--- hook FileManager.onShowPlusMenu：每次弹批量菜单前先把 FM 切到月读当前浏览的目录。
+--- Plus 菜单里「新建文件夹 / 选择文件夹内所有文件 / 粘贴」全按 file_chooser.path
+--- 和它自己的 item_table 走，而 FM 平时停在 ko-empty，不切过去这些操作就落在空目录上。
+--- hook 在函数本身而不是调用点：长按空白处、书格子、KOReader 自己的入口都经过它。
+local function hookPlusMenu()
+    local FM = require("apps/filemanager/filemanager")
+    if not FM or FM._book_plus_menu_hooked then return end
+    local orig = FM.onShowPlusMenu
+    if type(orig) ~= "function" then return end
+    FM._book_plus_menu_hooked = true
+    FM.onShowPlusMenu = function(self, ...)
+        local lib = active_library
+        if lib and not lib.desktop.closed and lib.group == "folder" then
+            syncFileManagerTo(lib:currentDir())
+        end
+        return orig(self, ...)
+    end
+end
+
+--- 弹 KOReader 原生的批量（Plus）菜单。
+---@param library table 书库实例（要知道当前目录）
+local function showPlusMenu(library)
+    active_library = library
+    hookPlusMenu()
+    local FM = require("apps/filemanager/filemanager")
+    local fm = FM and FM.instance
+    if not (fm and fm.onShowPlusMenu) then return end
+    fm:onShowPlusMenu()
+end
+
+---@return table|nil selected_files
+local function selectionState()
+    local FM = package.loaded["apps/filemanager/filemanager"]
+    local fm = FM and FM.instance
+    return fm and fm.selected_files or nil
+end
+
+--- 是否处于选择模式。
+---@return boolean
+local function inSelectMode()
+    return selectionState() ~= nil
+end
+
+--- 这本书能不能参与选择：只有带真实本地文件路径的书才有意义（云端书库那三个
+--- 批量动作吃的就是文件路径）。在线书 / WebDAV 远端书直接排除。
+---@param book table
+---@return string|nil path
+local function selectablePath(book)
+    if book.is_folder then return nil end
+    if book.source_id ~= "local" then return nil end
+    local path = book.path
+    if type(path) ~= "string" or path == "" then return nil end
+    if require("source.local.client").isRemote(path) then return nil end
+    return path
+end
+
+--- 切换一本书的选中状态。只动原生的 selected_files，月读自己不留状态。
+---@param path string
+local function toggleSelection(path)
+    local FM = require("apps/filemanager/filemanager")
+    local fm = FM and FM.instance
+    local sel = fm and fm.selected_files
+    if not sel then return end
+    sel[path] = not sel[path] and true or nil
+end
+
+--- 选择模式下重画书库。
+--- 封面遮罩自己会每帧查当前选中状态，所以这里只要让界面重绘一遍（不动 widget 树、
+--- 不重新查库），勾选就跟着变，不会闪；只刷内容区，顶栏和底栏不动。
+---@param library table
+local function redrawForSelection(library)
+    local desktop = library.desktop
+    if not desktop or desktop.closed then return end
+    local top_h = require("ui.themes.widgets.titlebar").height()
+    local bottom_h = require("ui.themes.widgets.tabbar").height()
+    UIManager:setDirty(desktop, "ui", Geom:new{
+        x = 0, y = top_h, w = desktop.dimen.w, h = desktop.dimen.h - top_h - bottom_h,
+    })
+end
+
 ---@class BookLibrary
 ---@field desktop BookDesktop
 ---@field filter table
@@ -181,7 +327,7 @@ end
 --- 换书籍列表的条件后回第一页重拉。
 function Library:refetch()
     self.page, self.state = 1, nil
-    self.desktop:updateView()
+    self.desktop:updateView("content")
 end
 
 --- 翻页条与滑动作用的页码：分组列表本地分页，书籍按查询分页。
@@ -193,10 +339,15 @@ end
 --- 切换分组页签（点当前页签即回到它的首页）：丢掉所有分组下钻条件。
 ---@param id string
 function Library:selectGroup(id)
+    local left_folder = self.group == "folder" and id ~= "folder"
     for _idx, g in ipairs(groupTabs()) do
         if g.key then self.filter[g.key], self.filter[g.flag] = nil, nil end
     end
     self.group, self.group_page, self.groups, self.dir = id, 1, nil, nil
+    -- 从文件夹页签切走时把底层 FM 也复位回书库根目录：它之前被同步到了刚浏览的那个
+    -- 子目录，不还原的话别的页签上按目录操作（Plus 菜单里的新建 / 粘贴等）还会落在
+    -- 那个文件夹里。
+    if left_folder then syncFileManagerTo(localRoot()) end
     self:refetch()
 end
 
@@ -207,9 +358,74 @@ function Library:openGroup(value)
     if value == "" then
         self.filter[g.flag] = true
     else
-        self.filter[g.key] = value
+        -- 作者 / 分类 / 系列都是多值字段（一本书可以有多个作者、多个分类或系列），
+        -- 点进分组相当于只勾中这一项。
+        self.filter[g.key] = { value }
     end
     self:refetch()
+end
+
+--- 把当前页各分组下的本地书路径一次性查出来，用于判断「整组是否被全选」。
+--- 本地源走 book_terms（一本书可能属于多个组），所以按 kind 查全量再分桶。
+---@param g table 当前分组页签
+---@param rows table[] groupCountsAsync 的行
+---@return table<string, string[]> value -> 本地路径数组
+function Library:groupMemberPaths(g, rows)
+    local out = {}
+    local BookDB = require("book.books_db")
+    local scope = require("book.catalog").libraryScope(self.desktop.source.id)
+    local is_local = scope == "local"
+        or (type(scope) == "table" and #scope == 1 and scope[1] == "local")
+    if not is_local then
+        -- 在线书没有本地路径，谈不上「被全选」。
+        return out
+    end
+    local TermsDB = require("book.terms_db")
+    local kind = (g.column == "authors") and "author" or g.column
+    local DB = require("utils.db")
+    local result, nrows = DB.query(
+        "SELECT t.term, b.stable_id FROM book_terms t"
+            .. " JOIN books b ON b.source_id=t.source_id AND b.stable_id=t.stable_id"
+            .. " WHERE b.source_id='local' AND b.deleted=0 AND b.hidden=0"
+            .. " AND t.kind=? AND b.stable_id<>'';", kind)
+    for i = 1, nrows or 0 do
+        local value = result[1][i]
+        local stable_id = result[2][i]
+        if type(value) == "string" and type(stable_id) == "string"
+            and not require("source.local.client").isRemote(stable_id) then
+            local list = out[value]
+            if not list then list = {}; out[value] = list end
+            list[#list + 1] = stable_id
+        end
+    end
+    return out
+end
+
+--- 选择模式下长按分组：把这一组下的本地书全选中。
+---@param g table 当前分组页签
+---@param value string 分组值，空串是空桶
+function Library:selectGroupMembers(g, value)
+    if not inSelectMode() or not g.column then return end
+    local BookDB = require("book.books_db")
+    local scope = require("book.catalog").libraryScope(self.desktop.source.id)
+    local members = BookDB.membersOf(g.column, scope, value)
+    local sel_state = selectionState()
+    if not sel_state then return end
+    local n = 0
+    for _idx, book in ipairs(members) do
+        -- 只收本地真实文件：在线书没有路径，批量动作也用不上。
+        if book.source_id == "local" and type(book.stable_id) == "string"
+            and not require("source.local.client").isRemote(book.stable_id) then
+            sel_state[book.stable_id] = true
+            n = n + 1
+        end
+    end
+    if n == 0 then
+        require("ui.themes.widgets.toast"):new{ text = _("这一组没有可选的本地书"), timeout = 2 }:show()
+        return
+    end
+    require("ui.themes.widgets.toast"):new{ text = T(_("已选中 %1 本"), n), timeout = 2 }:show()
+    self.desktop:updateView("content")
 end
 
 --- 从一组退回分组列表（group_page 保留）。
@@ -217,7 +433,7 @@ function Library:closeGroup()
     local g = self:currentGroup()
     self.filter[g.key], self.filter[g.flag] = nil, nil
     self.state = nil
-    self.desktop:updateView()
+    self.desktop:updateView("content")
 end
 
 --- 返回键：分组下钻退回列表；文件夹非根退上级。根页返回 false 让桌面吞掉。
@@ -252,7 +468,7 @@ function Library:toggleGroupView()
     local n = #(self.groups and self.groups.rows or {})
     local pages = math.max(1, math.ceil(math.max(n, 1) / per))
     self.group_page = math.min(pages, math.floor(first / per) + 1)
-    desktop:updateView()
+    desktop:updateView("content")
 end
 
 --- 网格 / 列表互切，尽量停在原来第一本书所在页。
@@ -262,7 +478,7 @@ function Library:toggleView()
     persist("library_view", self.view)
     self.page = math.floor(first / self:syncPageSize()) + 1
     self.state = nil
-    self.desktop:updateView()
+    self.desktop:updateView("content")
 end
 
 --- 取筛选计数；离开图书馆或换源后丢弃结果。
@@ -304,6 +520,51 @@ function Library:showStatus(anchor)
     end)
 end
 
+--- 系列下拉。
+---@param anchor table
+function Library:showSeries(anchor)
+    self:loadFilters(function(data, err)
+        if not data then
+            require("ui.themes.widgets.toast"):new{ text = err, timeout = 2 }:show()
+            return
+        end
+        Filter.openSeries(anchor, data, self.filter, function(filter)
+            self.filter = filter
+            self:refetch()
+        end)
+    end)
+end
+
+--- 标签（分类）下拉。
+---@param anchor table
+function Library:showTag(anchor)
+    self:loadFilters(function(data, err)
+        if not data then
+            require("ui.themes.widgets.toast"):new{ text = err, timeout = 2 }:show()
+            return
+        end
+        Filter.openTag(anchor, data, self.filter, function(filter)
+            self.filter = filter
+            self:refetch()
+        end)
+    end)
+end
+
+--- 作者下拉。
+---@param anchor table
+function Library:showAuthor(anchor)
+    self:loadFilters(function(data, err)
+        if not data then
+            require("ui.themes.widgets.toast"):new{ text = err, timeout = 2 }:show()
+            return
+        end
+        Filter.openAuthor(anchor, data, self.filter, function(filter)
+            self.filter = filter
+            self:refetch()
+        end)
+    end)
+end
+
 --- 拉当前页签的分组计数；分组变少（删书、改元数据后返回）时页码夹回末页，不停在空页。
 function Library:fetchGroups()
     local g = self:currentGroup()
@@ -311,7 +572,7 @@ function Library:fetchGroups()
     local source = desktop.source
     if not source then
         self.groups = { rows = {}, err = _("当前数据源不可用") }
-        desktop:updateView()
+        desktop:updateView("content")
         return
     end
     if self.filter_cancel then self.filter_cancel:cancel() end
@@ -324,7 +585,7 @@ function Library:fetchGroups()
         end
         self.groups = { rows = rows, err = not counts and (err or _("加载失败")) or nil }
         self.group_page = math.min(self.group_page, self:pages())
-        desktop:updateView()
+        desktop:updateView("content")
     end, MoonSettings.get("ui").library_group_cover ~= false)
 end
 
@@ -437,6 +698,26 @@ function Library:metrics()
     return Library.gridMetrics(w, h, Library.tabsHeight(), CoverCell.libraryConf())
 end
 
+--- 某个目录下（含子目录）的全部本地书路径，给「整夹全选」用。
+---@param dir string
+---@return string[]
+local function folderLocalPaths(dir)
+    if type(dir) ~= "string" or dir == "" then return {} end
+    local DB = require("utils.db")
+    local prefix = dir .. "/"
+    local result, nrows = DB.query(
+        "SELECT stable_id FROM books WHERE source_id='local' AND deleted=0 AND hidden=0"
+            .. " AND stable_id>=? AND stable_id<?;", prefix, prefix .. "\255")
+    local out = {}
+    for i = 1, nrows or 0 do
+        local p = result[1][i]
+        if type(p) == "string" and not require("source.local.client").isRemote(p) then
+            out[#out + 1] = p
+        end
+    end
+    return out
+end
+
 --- 按网格度量铺满一页封面格子（放不下的整行丢弃）。首页书架 / 最近阅读列表也用它。
 ---@param ctx table 构建上下文，提供尺寸、数据源和桌面宿主
 ---@param books table 按展示顺序排列的书籍列表
@@ -446,7 +727,15 @@ end
 ---@param lib table|nil CoverCell.libraryConf()（title / author 即封面下是否显示书名 / 作者）；书城不传
 ---@return table
 local function buildGrid(ctx, books, m, on_open, show_status, lib)
-    -- 文件夹条目没有详情 / 状态角标，整卡只用来进目录。
+    -- 文件夹条目（文件夹视图里的子目录）走 Rows.folder：纸片叠层 + 方框 + 册数角标，
+    -- 一眼能认出是目录。拿它当普通书渲染的话，封面是从夹内挑来的、标题又是目录名，
+    -- 结果就是一本书配了个不相干的名字，认不出来。
+    --
+    -- 对齐：书籍卡片的封面下面还有书名 / 作者行，文件夹卡片只有封面那块。
+    -- 同一个格子里上下居中会把它顶到「封面 + 标题」的正中间，看着歪。
+    -- 下方补一块等高的空白，让两者的封面顶边齐平。高度直接取网格度量里
+    -- cell_h - ch，就是 captionExtra 那份，不必重算。
+    local caption_extra = math.max(0, (m.cell_h or m.ch) - m.ch)
     local grid = VerticalGroup:new{ align = "left" }
     local rows = math.min(m.rows, math.ceil(#books / m.cols))
     for r = 1, rows do
@@ -456,10 +745,65 @@ local function buildGrid(ctx, books, m, on_open, show_status, lib)
             local book = books[(r - 1) * m.cols + c]
             if not book then break end
             if c > 1 then row[#row + 1] = HorizontalSpan:new{ width = m.gap } end
-            row[#row + 1] = CoverCell.build(
-                ctx, book, m.slot_w, m.cw, m.ch, on_open, show_status and not book.is_folder,
-                lib and lib.title, lib and lib.author, lib
-            )
+            if book.is_folder then
+                -- 选择模式下长按文件夹 = 选中夹内全部本地书；整夹都被选中时压暗。
+                local sel = inSelectMode() and selectionState() or nil
+                local hold, dim = nil, false
+                if sel and lib and lib.on_select then
+                    local paths = folderLocalPaths(book.dir)
+                    if #paths > 0 then
+                        hold = function()
+                            for _i, p in ipairs(paths) do sel[p] = true end
+                            require("ui.themes.widgets.toast"):new{
+                                text = T(_("已选中 %1 本"), #paths), timeout = 2 }:show()
+                            lib.on_select()
+                        end
+                        dim = true
+                        for _i, p in ipairs(paths) do
+                            if not sel[p] then dim = false; break end
+                        end
+                    end
+                end
+                local card = Rows.folder(ctx, nil, book.title, book.count or 0,
+                    m.slot_w, m.cw, m.ch, function() on_open(book, nil, m.cw, m.ch) end, hold, dim)
+                if caption_extra > 0 then
+                    -- 只补下方留白，不撑高卡片本身：封面顶边与书籍封面齐平。
+                    row[#row + 1] = VerticalGroup:new{
+                        align = "left",
+                        card,
+                        VerticalSpan:new{ width = caption_extra },
+                    }
+                else
+                    row[#row + 1] = card
+                end
+            else
+                -- 选择模式下：点一下就是勾选 / 取消，不走原来的打开逻辑。
+                local sel_path = inSelectMode() and selectablePath(book) or nil
+                local open_fn = on_open
+                if sel_path then
+                    open_fn = function()
+                        toggleSelection(sel_path)
+                        if lib and lib.on_select then lib.on_select() end
+                    end
+                elseif inSelectMode() then
+                    -- 在线书 / 文件夹不参与选择，点了不响应，免得误开。
+                    open_fn = function() end
+                end
+                -- 选择模式下所有可选中的格子都挂遮罩（选中与否由遮罩自己每帧查），
+                -- 这样勾选时只要重画那一格，不用重建整页。
+                local cell_lib = lib
+                if lib and sel_path then
+                    cell_lib = {}
+                    for k, v in pairs(lib) do cell_lib[k] = v end
+                    cell_lib.dim_path = sel_path
+                    cell_lib.dim = false
+                end
+                local cell = CoverCell.build(
+                    ctx, book, m.slot_w, m.cw, m.ch, open_fn, show_status,
+                    cell_lib and cell_lib.title, cell_lib and cell_lib.author, cell_lib
+                )
+                row[#row + 1] = cell
+            end
         end
         grid[#grid + 1] = row
     end
@@ -472,8 +816,9 @@ Library.buildGrid = buildGrid
 ---@param items table[]
 ---@param m table
 ---@param on_tap fun(value: string)
+---@param on_hold fun(value: string)|nil 长按（选择模式下一键选中整组）
 ---@return table
-local function buildFolders(ctx, items, m, on_tap)
+local function buildFolders(ctx, items, m, on_tap, on_hold)
     local grid = VerticalGroup:new{ align = "left" }
     local rows = math.min(m.rows, math.ceil(#items / m.cols))
     for r = 1, rows do
@@ -485,7 +830,7 @@ local function buildFolders(ctx, items, m, on_tap)
             if c > 1 then row[#row + 1] = HorizontalSpan:new{ width = m.gap } end
             row[#row + 1] = Rows.folder(ctx, item.books, item.name, item.count, m.slot_w, m.cw, m.ch, function()
                 on_tap(item.value)
-            end)
+            end, on_hold and function() on_hold(item.value) end or nil, item.all_selected == true)
         end
         grid[#grid + 1] = row
     end
@@ -530,39 +875,71 @@ end
 ---@param h number
 ---@param left table[]|fun(avail: number): table[] 函数形式：按右侧用掉后剩余的宽度构建
 ---@param right table[]|fun(compact: boolean): table[] 函数形式：放不下时以 compact=true 重建
+--- 工具条：左侧控件靠左，右侧控件靠右，中间留白撑满。
+--- 可用宽度固定成 [pad, w-pad]，和下面书本网格同一个 space.md，左右边界对齐。
+--- 排不下时依次退让：先压间距，再按 level 逐级舍按钮，最后才接受溢出。
+---@param w number
+---@param h number
+---@param left table[]|fun(level: number): table[] 函数形式按裁剪级别重建
+---@param right table[]|fun(compact: boolean, level: number): table[] 函数形式同理
 ---@return table
 local function toolbar(w, h, left, right)
     local t = Theme.current()
-    local pad, gap = Theme.px(t.space.md), Theme.px(t.space.sm)
-    local function sum(list)
-        local n = gap * math.max(0, #list - 1)
+    local pad, gap0 = Theme.px(t.space.md), Theme.px(t.space.sm)
+    local avail = math.max(1, w - pad * 2)
+    local function width(list)
+        local n = 0
         for _idx, child in ipairs(list) do n = n + child:getSize().w end
         return n
     end
-    if type(right) == "function" then
-        local build = right
-        right = build(false)
-        local lw = type(left) == "function" and 0 or sum(left)
-        if pad * 2 + gap + lw + sum(right) > w then right = build(true) end
+    --- 按某一档组装，返回左右列表、内容总宽（含压过后的间距）和该档的间距。
+    local function layout(level, compact)
+        local r = type(right) == "function" and right(compact, level) or right
+        local rw = width(r)
+        -- 左组的自适应文字（下钻时的组名）需要知道右侧占掉多少。
+        local l = type(left) == "function" and left(level, avail - rw - gap0) or left
+        local lw = width(l)
+        local sep = math.max(0, #l - 1) + math.max(0, #r - 1) + (((#l > 0) and (#r > 0)) and 1 or 0)
+        local g = gap0
+        if lw + rw + g * sep > avail and sep > 0 then
+            -- 间距只是视觉留白，先压它；压到刚好放下，最低 1px。
+            g = math.max(1, math.floor((avail - lw - rw) / sep))
+        end
+        return l, r, lw + rw + g * sep, g
     end
-    if type(left) == "function" then left = left(w - pad * 2 - gap * 2 - sum(right)) end
+    -- 从全套开始逐级舍按钮：0 全套、1 没视图、2 没随机、3 没刷新、4 没状态筛选、5 没册数。
+    -- 每档先试文字版再试图标版；到 5 还排不下就接受溢出，不再继续舍。
+    local best
+    for level = 0, 5 do
+        for _, compact in ipairs({ false, true }) do
+            local l, r, used, g = layout(level, compact)
+            best = best or { l = l, r = r, used = used, gap = g }
+            if used <= avail then
+                best = { l = l, r = r, used = used, gap = g }
+                break
+            end
+        end
+        if best.used <= avail then break end
+    end
     local bar = HorizontalGroup:new{ align = "center", HorizontalSpan:new{ width = pad } }
-    local used = pad * 2
+    local used = 0
     local function put(list)
-        for i, child in ipairs(list) do
-            if i > 1 then
-                bar[#bar + 1] = HorizontalSpan:new{ width = gap }
-                used = used + gap
+        for _idx, child in ipairs(list) do
+            if used > 0 then
+                bar[#bar + 1] = HorizontalSpan:new{ width = best.gap }
+                used = used + best.gap
             end
             bar[#bar + 1] = child
             used = used + child:getSize().w
         end
     end
-    put(left)
+    put(best.l)
     local filler = HorizontalSpan:new{ width = 0 }
     bar[#bar + 1] = filler
-    put(right)
-    filler.width = math.max(gap, w - used)
+    put(best.r)
+    -- 下限 0：内容刚好占满时 filler 不能硬撑出 gap，否则 bar 比 w 宽，
+    -- CenterContainer 会把它居中推到屏幕外，左侧就看不见了。
+    filler.width = math.max(0, avail - used)
     bar[#bar + 1] = HorizontalSpan:new{ width = pad }
     return CenterContainer:new{ dimen = Geom:new{ w = w, h = h }, bar }
 end
@@ -575,14 +952,17 @@ end
 ---@param body_h number
 ---@param pager table Pager.widget 参数（width 由这里补）
 ---@return table
-local function frame(w, h, head, body, body_h, pager)
+local function frame(w, h, head, body, body_h, pager, library)
     local group = VerticalGroup:new{ align = "left" }
     for _idx, widget in ipairs(head) do group[#group + 1] = widget end
     group[#group + 1] = body
     group[#group + 1] = VerticalSpan:new{ width = math.max(0, body_h - body:getSize().h) }
     pager.width = w
     group[#group + 1] = Pager.widget(pager)
-    return Box:new{ style = { bg = Theme.current().color.page }, width = w, height = h, group }
+    local box = Box:new{ style = { bg = Theme.current().color.page }, width = w, height = h, group }
+    -- 空白处的长按由 Desktop:onHoldContent 处理（桌面层手势），这里不包 Tap：
+    -- 试过在 Box 外套一层，长按落不到，Blank 区域的事件到不了那个 Tap。
+    return box
 end
 
 --- 分组页签条：当前页签粗体加下划线。
@@ -772,7 +1152,11 @@ function Library:build(ctx, state, opts)
     local books = state.books
     local body
     if books and #books > 0 then
-        body = buildGrid(ctx, books, m, opts.on_open, opts.show_status)
+        -- 书城页长按：弹的按钮和点进详情页看到的一致（加入书库 / 开始阅读 / 导出 EPUB）。
+        local lib = opts.on_hold and { extra = { hold = function(book, _cover, _cw, _ch, dimen)
+            opts.on_hold(book, dimen)
+        end } } or nil
+        body = buildGrid(ctx, books, m, opts.on_open, opts.show_status, lib)
     else
         body = emptyBody(w, m.grid_h, not books and _("加载中…") or state.err or opts.empty_text or _("没有书籍"),
             opts.empty_sub, opts.empty_action)
@@ -799,9 +1183,39 @@ local function refreshButton(library)
     }
 end
 
---- 书籍视图的工具条右侧：排序、筛选、视图切换、搜索、刷新，搜索中再加清除。
+--- 选择模式开关：图标本身表示当前状态（勾选框），点击切进 / 切出。
+---@param library table
+---@return BookThemeButton
+local function selectButton(library)
+    local on = inSelectMode()
+    return Button:new{
+        icon = on and "check_box" or "check_box_outline_blank",
+        variant = on and "primary" or "ghost", size = "small",
+        callback = function()
+            local FM = require("apps/filemanager/filemanager")
+            local fm = FM and FM.instance
+            if fm and fm.onToggleSelectMode then fm:onToggleSelectMode(false) end
+            -- 图标要跟着换，必须重建这一页（工具条按当前状态现造）。不清 state，
+            -- 所以不会重新查库；范围只到内容区。hookSelectMode 里那次 nextTick 重画
+            -- 会跟着再来一次，但同一帧内只是重建一次页面，不会额外闪。
+            library.desktop:updateView("content")
+        end,
+    }
+end
+
+--- 书籍视图的工具条右侧：排序、筛选、搜索、刷新，有筛选时重置收尾。
+---@param compact boolean|nil 放不下文字时换成纯图标
+---@param level number|nil 空间不足时的裁剪级别：>=3 去掉刷新，>=4 再去掉状态筛选
 ---@return table[]
-function Library:bookTools(compact)
+function Library:bookTools(compact, level)
+    level = level or 0
+    -- 系列 / 标签 / 作者这三个筛选按钮由设置 ui.library_filters 决定开不开（默认全关），
+    -- 开着的才进工具栏。当前分组页签同维度的那个自动隐藏：系列页签再按系列筛只是在
+    -- 当前组里过滤自己。
+    local f = self.filter
+    local column = self:currentGroup().column
+    local enabled = {}
+    for _idx, id in ipairs(MoonSettings.get("ui").library_filters or {}) do enabled[id] = true end
     local sort_btn, status_btn
     if compact then
         sort_btn = Button:new{
@@ -822,28 +1236,107 @@ function Library:bookTools(compact)
             callback = function() self:showStatus(status_btn.dimen) end,
         }
     end
-    local tools = {
-        sort_btn,
-        status_btn,
-        Button:new{
-            icon = self.view == "list" and "grid_view" or "view_list", variant = "ghost", size = "small",
-            callback = function() self:toggleView() end,
-        },
-        Button:new{ icon = "search", variant = "ghost", size = "small", callback = function() self:showSearch() end },
-        refreshButton(self),
+    -- 三个可配置的筛选：id 对应 ui.library_filters 里的项，column 是它对应的分组页签。
+    -- 顺序跟分组页签一致：作者、系列、标签。
+    local filter_specs = {
+        { id = "author", column = "authors", icon = "person", text = _("作者"),
+            on = f.author ~= nil or f.unauthor ~= nil,
+            open = function(btn) self:showAuthor(btn.dimen) end },
+        { id = "series", column = "series", icon = "collections_bookmark", text = _("系列"),
+            on = f.series ~= nil or f.unseries ~= nil,
+            open = function(btn) self:showSeries(btn.dimen) end },
+        { id = "category", column = "category", icon = "tag", text = _("标签"),
+            on = f.category ~= nil or f.uncategorized ~= nil,
+            open = function(btn) self:showTag(btn.dimen) end },
     }
-    if self.total > 0 and MoonSettings.get("ui").library_random then
-        table.insert(tools, 3, Button:new{
-            icon = "casino", variant = "ghost", size = "small", callback = function() self:openRandom() end,
-        })
+    local filter_btns = {}
+    for _idx, spec in ipairs(filter_specs) do
+        if enabled[spec.id] and column ~= spec.column then
+            local btn
+            if compact then
+                btn = Button:new{
+                    icon = spec.icon, variant = spec.on and "primary" or "ghost", size = "small",
+                    callback = function() spec.open(btn) end,
+                }
+            else
+                btn = Button:new{
+                    text = spec.text, icon = "arrow_drop_down", trailing = true, size = "small",
+                    variant = spec.on and "primary" or "ghost",
+                    callback = function() spec.open(btn) end,
+                }
+            end
+            filter_btns[#filter_btns + 1] = btn
+        end
     end
-    if self.filter.search then
+    -- 右侧：排序 → 状态 → 各筛选 → 搜索 → 刷新，有筛选时重置收尾（对齐 v0.7.3）。
+    -- 空间不够时按 level 依次舍掉：>=4 先没状态筛选，>=3 再没刷新。
+    local tools = {}
+    tools[#tools + 1] = sort_btn
+    if level < 4 then tools[#tools + 1] = status_btn end
+    for _idx, btn in ipairs(filter_btns) do tools[#tools + 1] = btn end
+    tools[#tools + 1] = Button:new{ icon = "search", variant = "ghost", size = "small",
+        callback = function() self:showSearch() end }
+    if level < 3 then tools[#tools + 1] = refreshButton(self) end
+    -- 有筛选才给「重置」：一键清掉状态 / 系列 / 标签 / 搜索等全部条件，回到全量列表。
+    -- 它涵盖原来单独的「清除搜索」，所以那个按钮不再单列。
+    if self:hasFilters() then
         tools[#tools + 1] = Button:new{
-            icon = "search_off", variant = "ghost", size = "small",
-            callback = function() self:applySearch("") end,
+            icon = "reset_shutter_speed", variant = "ghost", size = "small",
+            callback = function() self:resetFilters() end,
         }
     end
     return tools
+end
+
+--- 书籍视图工具条左侧的图标按钮：随机（按设置决定是否出现）、视图切换。
+--- 放到左边是为了给右边的筛选项腾地方：四个下拉加搜索 / 刷新 / 重置在窄屏上会挤爆。
+---@param level number|nil 空间不足时的裁剪级别：>=1 去掉视图，>=2 去掉随机
+---@return table[]
+function Library:viewTools(level)
+    level = level or 0
+    -- 挂钩原生切换函数（幂等）：别的插件或手势切选择模式时，月读跟着重画。
+    hookSelectMode()
+    local tools = {}
+    -- 选择模式只对本地书有意义（批量动作吃的是本地文件路径），在线源 / 书城页不给这个按钮。
+    local source = self.desktop.source
+    if source and source.id == "local" then
+        tools[#tools + 1] = selectButton(self)
+    end
+    if level < 2 and self.total > 0 and MoonSettings.get("ui").library_random then
+        tools[#tools + 1] = Button:new{
+            icon = "casino", variant = "ghost", size = "small",
+            callback = function() self:openRandom() end,
+        }
+    end
+    if level < 1 then
+        tools[#tools + 1] = Button:new{
+            icon = self.view == "list" and "grid_view" or "view_list", variant = "ghost", size = "small",
+            callback = function() self:toggleView() end,
+        }
+    end
+    return tools
+end
+
+--- 一键清空所有筛选（含搜索词），回到未筛选的全量列表。排序不动。
+function Library:resetFilters()
+    -- 逐个字段置 nil 保留表本身：别处可能持有同一个 filter 引用。
+    for _idx, key in ipairs({ "search", "category", "uncategorized", "series", "unseries",
+        "author", "unauthor", "read_status", "downloaded", "hidden", "source_id" }) do
+        self.filter[key] = nil
+    end
+    self:refetch()
+end
+
+--- 是否还有任何筛选生效（决定要不要给「重置」按钮）。
+---@return boolean
+function Library:hasFilters()
+    local f = self.filter
+    return (f.search and f.search ~= "")
+        or f.category ~= nil or f.uncategorized ~= nil
+        or f.series ~= nil or f.unseries ~= nil
+        or f.author ~= nil or f.unauthor ~= nil
+        or f.read_status ~= nil or f.downloaded ~= nil or f.hidden ~= nil
+        or f.source_id ~= nil
 end
 
 --- 图书馆页面：页签 + 工具条 + 分组列表 / 书籍（网格或列表）+ 翻页。
@@ -852,6 +1345,19 @@ end
 function Library:buildPage(ctx)
     local t = Theme.current()
     local w, h = ctx.width, ctx.height
+    -- 记下自己是当前打开的书库，并挂上 Plus 菜单的目录同步（幂等）。
+    active_library = self
+    hookPlusMenu()
+    -- 当前源不是本地源时，选择模式没有意义（选中的都是在线书，批量动作用不上），
+    -- 顺手把残留的选择模式关掉，免得切回来还是一堆挂着勾的状态。
+    do
+        local src = self.desktop.source
+        if src and src.id ~= "local" and inSelectMode() then
+            local FM = require("apps/filemanager/filemanager")
+            local fm = FM and FM.instance
+            if fm and fm.onToggleSelectMode then fm:onToggleSelectMode(false) end
+        end
+    end
     -- 旋转或切换分组样式后每页变少，页码夹回末页，避免停在空页。
     if self:inGroupList() and self.groups and #self.groups.rows > 0 then
         local per = self:groupLayout(w, h).page_size
@@ -872,63 +1378,120 @@ function Library:buildPage(ctx)
         local g = self:currentGroup()
         local groups = self.groups
         local left = { Text.line("caption", T(_("共%1"), groups and #groups.rows or 0), muted) }
-        local right = {
-            Button:new{
-                icon = self.group_view == "rows" and "folder" or "view_list",
-                variant = "ghost", size = "small",
-                callback = function() self:toggleGroupView() end,
-            },
-            Button:new{ icon = "search", variant = "ghost", size = "small", callback = function() self:showSearch() end },
-            refreshButton(self),
-        }
+        -- 右侧给了函数而不是固定表：toolbar 才会按 level / compact 逐级收缩。
+        -- 固定表会让 compact、level 全被忽略，一放不下就直接溢出屏幕。
+        -- 档位跟书籍页签一致：0 全套、1 没视图、3 没刷新；5 再舍掉选择开关，留搜索。
+        local right = function(_compact, level)
+            level = level or 0
+            local list = {}
+            local gsrc = self.desktop.source
+            if level < 5 and gsrc and gsrc.id == "local" then
+                list[#list + 1] = selectButton(self)
+            end
+            if level < 1 then
+                list[#list + 1] = Button:new{
+                    icon = self.group_view == "rows" and "folder" or "view_list",
+                    variant = "ghost", size = "small",
+                    callback = function() self:toggleGroupView() end,
+                }
+            end
+            list[#list + 1] = Button:new{ icon = "search", variant = "ghost", size = "small",
+                callback = function() self:showSearch() end }
+            if level < 3 then list[#list + 1] = refreshButton(self) end
+            return list
+        end
         local body
         if groups and #groups.rows > 0 then
             local page_items = {}
             local first = (self.group_page - 1) * m.page_size
+            -- 选择模式下要判断「这一组是不是被全选了」：一次性把各组的本地书路径查出来，
+            -- 逐组查库太慢。
+            local selected = inSelectMode() and selectionState() or nil
+            local group_paths = nil
+            if selected and g.column then
+                group_paths = self:groupMemberPaths(g, groups.rows)
+            end
             for i = first + 1, math.min(#groups.rows, first + m.page_size) do
                 local row = groups.rows[i]
+                local all_selected = false
+                if group_paths then
+                    local paths = group_paths[row.value] or {}
+                    all_selected = #paths > 0
+                    for _i, p in ipairs(paths) do
+                        if not selected[p] then all_selected = false; break end
+                    end
+                end
                 page_items[#page_items + 1] = {
                     value = row.value,
                     name = row.value ~= "" and row.value or g.empty,
                     count = row.count,
                     books = row.books,
+                    all_selected = all_selected,
                 }
             end
             if self.group_view == "rows" then
                 body = VerticalGroup:new{ align = "left" }
                 for _idx, item in ipairs(page_items) do
+                    -- 单击照常进组；选择模式下长按才是「选中整组」。
                     body[#body + 1] = Rows.group(item.name, item.count, w, function()
                         self:openGroup(item.value)
-                    end)
+                    end, inSelectMode() and function()
+                        self:selectGroupMembers(g, item.value)
+                    end or nil)
                 end
             else
-                body = buildFolders(ctx, page_items, m, function(value) self:openGroup(value) end)
+                body = buildFolders(ctx, page_items, m,
+                    function(value) self:openGroup(value) end,
+                    inSelectMode() and function(value) self:selectGroupMembers(g, value) end or nil)
             end
         else
             body = emptyBody(w, m.grid_h, not groups and _("加载中…") or groups.err or _("没有书籍"))
         end
-        return frame(w, h, { tabs, toolbar(w, m.top_h, left, right) }, body, m.grid_h, pager)
+        return frame(w, h, { tabs, toolbar(w, m.top_h, left, right) }, body, m.grid_h, pager, self)
     end
 
     local m = self:metrics()
     local g = self:currentGroup()
     local dir = g.id == "folder" and self:currentDir()
     -- 下钻中（分组里 / 文件夹非根）：「上级」+ 当前名，返回与返回键同一条路。
-    local name = g.key and (self.filter[g.key] or g.empty)
+    -- 分类 / 系列是多选数组，点进分组时只勾了一项，取第一项当标题。
+    local gv = g.key and self.filter[g.key]
+    if type(gv) == "table" then gv = gv[1] end
+    local name = (g.key and (gv or g.empty))
         or dir and dir ~= localRoot() and (dir:match("([^/]+)$") or dir)
-    local left
+    local left, right
     if name then
+        -- 下钻中：上级键 + 当前组名，右侧放筛选工具。
         local back = Button:new{
             icon = "arrow_back", variant = "ghost", size = "small",
             callback = function() self:onBack() end,
         }
-        left = function(avail)
-            local room = avail - back:getSize().w - Theme.px(t.space.sm)
-            return { back, Text.line("body", name, { bold = true, color = t.color.accent,
+        -- 组名宽度按剩余空间自适应（avail 由 toolbar 传入，已扣掉右侧工具）。
+        -- 分组里的书同样要能批量选，所以 viewTools 也放进来；它们占的宽度要先扣掉，
+        -- 否则组名按满宽排版，加上按钮就顶出屏幕。
+        left = function(level, avail)
+            local tools = self:viewTools(level)
+            local tools_w, tools_n = 0, #tools
+            for _i, btn in ipairs(tools) do tools_w = tools_w + btn:getSize().w end
+            local gap = Theme.px(t.space.sm)
+            local room = (avail or 0) - back:getSize().w - gap
+                - tools_w - gap * tools_n
+            local list = { back, Text.line("body", name, { bold = true, color = t.color.accent,
                 width = math.max(Theme.px(t.space.md), room) }) }
+            for _i, btn in ipairs(tools) do list[#list + 1] = btn end
+            return list
         end
     else
-        left = { Text.line("caption", T(dir and _("%1 项") or _("%1 本书"), self.total), muted) }
+        -- 左边：册数 + 随机 / 视图切换（按 level 可能被逐级舍掉）。
+        left = function(level)
+            local list = {}
+            if level < 5 then
+                list[#list + 1] = Text.line("caption",
+                    T(dir and _("%1 项") or _("%1 本书"), self.total), muted)
+            end
+            for _idx, btn in ipairs(self:viewTools(level)) do list[#list + 1] = btn end
+            return list
+        end
     end
     local state = self.state or {}
     local books = state.books
@@ -964,7 +1527,18 @@ function Library:buildPage(ctx)
         local lib = CoverCell.libraryConf()
         local on_tap = on_open
         if lib.tap_detail then on_tap = function(book) on_detail(book) end end
-        local ACTIONS = { open = on_open, detail = function(book) on_detail(book) end }
+        local ACTIONS = {
+            open = on_open,
+            detail = function(book) on_detail(book) end,
+            -- 「弹出菜单」：月读自己的详情操作菜单，锚在封面位置。
+            menu = function(book, _cover, _cw, _ch, dimen)
+                require("desktop.detail").openMenu(self.desktop, book, dimen)
+            end,
+            -- 「KOReader 菜单」：原生文件对话框（重命名、转格式、导出高亮…）。
+            native = function(book)
+                require("desktop").nativeMenu(self.desktop, book)
+            end,
+        }
         -- 文件夹条目没有书可开，只响应单击进目录。
         local function bookOnly(action)
             if not action then return nil end
@@ -972,7 +1546,28 @@ function Library:buildPage(ctx)
                 if not book.is_folder then action(book, ...) end
             end
         end
+        -- 单击也走同一套：设置成「弹出菜单 / KOReader 菜单」时点封面直接弹，不再只是开关书。
+        if lib.tap ~= "open" and lib.tap ~= "detail" and ACTIONS[lib.tap] then
+            on_tap = bookOnly(ACTIONS[lib.tap])
+        end
         lib.extra = { double = bookOnly(ACTIONS[lib.double]), hold = bookOnly(ACTIONS[lib.hold]) }
+        -- 勾选后重画：遮罩跟着变。
+        lib.on_select = function() redrawForSelection(self) end
+        lib.selected = selectionState()
+        -- 选择模式下长按任意一本就是弹批量操作菜单（KOReader 原生 Plus 菜单，
+        -- 云端书库的批量上传 / 下载就注册在那里）。
+        do
+            local hold = lib.extra.hold
+            lib.extra.hold = function(book, ...)
+                if inSelectMode() then
+                    local FM = require("apps/filemanager/filemanager")
+                    local fm = FM and FM.instance
+                    if fm and fm.onShowPlusMenu then fm:onShowPlusMenu() end
+                    return
+                end
+                if hold then return hold(book, ...) end
+            end
+        end
         if g.id == "folder" then
             local tap_book = on_tap
             on_tap = function(book, ...)
@@ -982,14 +1577,14 @@ function Library:buildPage(ctx)
         body = buildGrid(ctx, books, m, on_tap, true, lib)
     end
     ---@type function|table
-    local right = function(compact) return self:bookTools(compact) end
+    local right = function(compact, level) return self:bookTools(compact, level) end
     if g.id == "folder" then
         right = {
             Button:new{ icon = "search", variant = "ghost", size = "small", callback = function() self:showSearch() end },
             refreshButton(self),
         }
     end
-    return frame(w, h, { tabs, toolbar(w, m.top_h, left, right) }, body, m.grid_h, pager)
+    return frame(w, h, { tabs, toolbar(w, m.top_h, left, right) }, body, m.grid_h, pager, self)
 end
 
 --- 异步拉取图书馆列表。
@@ -1005,7 +1600,7 @@ function Library:fetch()
             books = books,
             err = err,
         }
-        self.desktop:updateView()
+        self.desktop:updateView("content")
     end
 
     if self.fetch_cancel then
@@ -1060,9 +1655,9 @@ function Library:query()
         page = self.page,
         page_size = self.page_size,
         search = f.search or "",
-        category = f.category or "",
+        category = f.category,
         uncategorized = not not f.uncategorized,
-        series = f.series or "",
+        series = f.series,
         unseries = not not f.unseries,
         author = f.author or "",
         unauthor = not not f.unauthor,
@@ -1149,7 +1744,7 @@ function Library:gotoPage(page)
     if self:inGroupList() then
         if page == self.group_page then return end
         self.group_page = page
-        self.desktop:updateView()
+        self.desktop:updateView("content")
         return
     end
     if page == self.page and self.state and self.state.books then
@@ -1178,8 +1773,9 @@ function Library:verifyDownloads()
         self._verify_job = nil
         local desktop = self.desktop
         if changed == 0 or desktop.closed or desktop.tab ~= "library" then return end
-        self.state = nil
-        desktop:updateView()
+        -- 下载标记变了要把列表重拉一遍。不要 state=nil 后立刻 updateView：那样会先画一版
+        -- 空列表再等 fetch 回来画第二版，屏幕闪两次。直接走 fetch，结果到了再重画一次。
+        self:fetch()
     end)
 end
 
@@ -1267,5 +1863,8 @@ function Library:onEvent(event, payload)
         self:gotoPage(self:currentPage() - 1)
     end
 end
+
+--- 内容区空白处长按：桌面层手势调这里（见 Desktop:onHoldContent）。
+Library.showPlusMenu = showPlusMenu
 
 return Library

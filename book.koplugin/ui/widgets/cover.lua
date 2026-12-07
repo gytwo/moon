@@ -59,7 +59,8 @@ function CoverCell.opener(owner, ctx, open)
     end
 end
 
---- 「更多」按钮的动作：mode 为 "none" 不给（按钮不画），"menu" 弹详情页右上角菜单，其余进详情。
+--- 「更多」按钮的动作：mode 为 "none" 不给（按钮不画），"menu" 弹详情页右上角菜单，
+--- "native" 弹 KOReader 原生文件对话框，其余进详情。
 ---@param ctx table 需要 desktop 与 on_detail
 ---@param book Book
 ---@param mode string|nil
@@ -68,6 +69,11 @@ function CoverCell.moreAction(ctx, book, mode)
     if mode == "none" then return nil end
     if mode == "menu" then
         return function(dimen) require("desktop.detail").openMenu(ctx.desktop, book, dimen) end
+    end
+    if mode == "native" then
+        return function()
+            require("desktop").nativeMenu(ctx.desktop, book)
+        end
     end
     return function() ctx.on_detail(book) end
 end
@@ -100,6 +106,10 @@ function CoverCell.build(ctx, book, slot_w, cw, ch, on_open, show_status, show_t
         -- 图书馆右下角「更多」进详情（角标自带点击区，先于整卡收到点按）；书城整卡即详情，不画「更多」。
         more = status and CoverCell.moreAction(ctx, book, lib and lib.more),
         show_parent = ctx.desktop,
+        -- 选择模式下压暗封面：dim_path 传进去后遮罩自己每帧查当前选中状态，
+        -- 勾选变化只需重画那一格，不用重建整页。
+        dim = lib and lib.dim == true,
+        dim_path = lib and lib.dim_path or nil,
     }
     if lib and lib.kobo then
         -- Kobo：封面上不留东西，下载 / 缓存状态、进度、更多都收到封面下一行。
@@ -135,6 +145,7 @@ function CoverCell.libraryConf()
         title = conf.library_title,
         author = conf.library_author,
         kobo = conf.library_style == "kobo",
+        tap = conf.library_tap,
         tap_detail = conf.library_tap == "detail",
         double = conf.library_double_tap,
         hold = conf.library_hold,

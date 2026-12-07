@@ -47,6 +47,20 @@ local _ = require("gettext")
 ---@class BookThemeRow
 local Row = {}
 
+--- 长按行时弹出的完整说明：设置行的副标题在窄屏上常被截断，长按看全文。
+--- 用 TextViewer 的居中卡片式：短文本高度随内容，长的自动分页。
+---@param title string|nil
+---@param body string
+local function showDetail(title, body)
+    require("ui.themes.widgets.text_viewer"):new{
+        title = title,
+        text = body,
+        fullscreen = false,
+    }:show()
+end
+
+Row.showDetail = showDetail
+
 --- 行高：单行取 row.height，有副标题再加一行说明字；给了 height 就用它（封面行）。
 ---@param has_subtitle boolean
 ---@param height number|nil 逻辑像素；nil 用主题行高
@@ -156,9 +170,17 @@ function Row.widget(opts)
             dimen = Geom:new{ w = opts.width, h = divider },
         }
     end
+    -- 有副标题但没自带长按的行，长按看完整说明：窄屏上副标题常被截断，
+    -- 只靠一行小字看不全。已有 hold_callback 的行尊重原来的行为。
+    local hold = enabled and opts.hold_callback or nil
+    if not hold and opts.subtitle then
+        local sub = opts.subtitle
+        local title = opts.title
+        hold = function() showDetail(title, sub) end
+    end
     local widget = Tap.wrap(group,
         enabled and opts.callback or nil,
-        enabled and opts.hold_callback or nil)
+        hold)
     -- 设置搜索靠这两个字段取行文字，不必解析控件树。
     widget.row_title, widget.row_subtitle = opts.title, opts.subtitle
     return widget

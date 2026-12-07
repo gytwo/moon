@@ -102,7 +102,7 @@ local function applyChapterTarget(chapter, ui)
     if target.within == nil and target.direction == nil and target.xpointer == nil then return end
     local within, direction = target.within, target.direction
 
-    require("ui/uimanager"):nextTick(require("ui.guard").wrap("chapter jump", function()
+    local function jump()
         if chapter_session ~= chapter or ui.document.file ~= target.path then return end
         if target.xpointer then
             ui:handleEvent(require("ui/event"):new("GotoXPointer", target.xpointer, target.xpointer))
@@ -112,16 +112,23 @@ local function applyChapterTarget(chapter, ui)
             require("reader.session.progress").gotoFraction(ui, within)
             return
         end
-        local page = 1
-        if direction == "prev" then
-            page = ui.document:getPageCount()
-            if page <= 1 then return end
-        end
+        -- 目标页：往后翻停章首，往前翻停章尾。无条件跳 —— 打开时按 .sdr 记的位置，
+        -- 不一定是我们要的那一页，交给 GotoPage 统一处理最稳。
+        local want_page = (direction == "prev") and ui.document:getPageCount() or 1
         if ui.link then
             ui.link:addCurrentLocationToStack()
         end
-        ui:handleEvent(require("ui/event"):new("GotoPage", page))
-    end))
+        ui:handleEvent(require("ui/event"):new("GotoPage", want_page))
+    end
+
+    -- 同步跳，别再排下一次 UI 循环：那时首帧已经画到屏幕上了，
+    -- 先显示章首再跳到章尾，电子墨水屏上就是非常显眼的一次闪烁。
+    -- 排版还没就绪（页数 / 当前页取不到）时才退回 nextTick。
+    local ok, err = pcall(jump)
+    if not ok then
+        require("ui/uimanager"):nextTick(require("ui.guard").wrap("chapter jump", jump))
+        logger.dbg("book.chapter jump deferred", tostring(err))
+    end
 end
 
 ---@param view table|nil

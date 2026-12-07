@@ -15,6 +15,7 @@
 local Device = require("device")
 local Blitbuffer = require("ffi/blitbuffer")
 local Geom = require("ui/geometry")
+local Widget = require("ui/widget/widget")
 local Layout = require("features.bars.layout")
 local Guard = require("ui.guard")
 local _ = require("gettext")
@@ -93,43 +94,21 @@ local function savePreference(key, on)
 end
 
 --- 设置系统顶栏开/关（同步 configurable + crengine，与 Aa 菜单一致）。
---- 开着时若页眉高度为 0（子项全关 → setPageHeaderInfo(0)），先开时钟占位再发事件。
+---
+--- 语义：开了「替代系统顶栏」就关掉 crengine 原生页眉（status_line=1），由月读画在屏幕顶部，
+--- 正文让开的空间由顶部页边距提供 —— 原生页眉不再被画出来，也就没有「没盖住那一帧」的残留。
+--- 没开替代时交回原生页眉（status_line=0），月读不画。
 ---@param ui table ReaderUI
----@param enabled boolean
-function Bars.setSystemTop(ui, enabled)
+---@param _enabled boolean 顶栏偏好；不影响原生页眉的开关，只看替代开关
+function Bars.setSystemTop(ui, _enabled)
     if not ui.rolling or not ui.document then
         return
     end
     local doc = ui.document
     local config = doc.configurable
-    -- 顶栏透明时不用 CRE 原生页眉（它画进页面位图，没法透明），占位改由顶部页边距预留。
-    enabled = enabled and not Layout.transparent("top")
-    local next_val = enabled and 0 or 1
-    local height_ok = not enabled
-        or (type(doc.getHeaderHeight) == "function" and doc:getHeaderHeight() > 0)
-    if config.status_line == next_val and height_ok then
+    local next_val = Layout.replace("top") and 1 or 0
+    if config.status_line == next_val then
         return
-    end
-    local cre = doc._document
-    local settings = require("utils.settings").get("features.bars")
-    if enabled and not height_ok then
-        -- 改的是 KOReader 全局设置：记下原值，关顶栏时还原，免得关 bars 后 CREngine 自带页眉时钟莫名开着。
-        if settings.cre_header_clock_prev == nil then
-            settings.cre_header_clock_prev = G_reader_settings:readSetting("cre_header_clock") or false
-            require("utils.settings").save("features.bars", settings)
-        end
-        if cre and type(cre.setIntProperty) == "function" then
-            cre:setIntProperty("window.status.clock", 1)
-        end
-        G_reader_settings:saveSetting("cre_header_clock", 1)
-    elseif not enabled and settings.cre_header_clock_prev ~= nil then
-        local prev = settings.cre_header_clock_prev
-        G_reader_settings:saveSetting("cre_header_clock", prev or nil)
-        if cre and type(cre.setIntProperty) == "function" then
-            cre:setIntProperty("window.status.clock", prev == 1 and 1 or 0)
-        end
-        settings.cre_header_clock_prev = nil
-        require("utils.settings").save("features.bars", settings)
     end
     local Event = require("ui/event")
     ui:handleEvent(Event:new("ConfigChange", "status_line", next_val))
@@ -203,7 +182,9 @@ function Bars.injectStatusLine(doc_settings, document)
     if type(document.setStatusLineProp) ~= "function" then
         return
     end
-    doc_settings:saveSetting("copt_status_line", Bars.topBarPreference() and not Layout.transparent("top") and 0 or 1)
+    -- 开了替代：关掉原生页眉（1），由月读画顶栏、自己留顶部边距；
+    -- 没开替代：交给原生页眉（0），月读不画也不留边距。
+    doc_settings:saveSetting("copt_status_line", Layout.replace("top") and 1 or 0)
     Bars.hookTopMargin(document)
     document._book_bars_top_reserve = Bars.topReserve()
 end
@@ -226,6 +207,7 @@ end
 ---@return number
 function Bars.topReserve()
     if Bars.topBarPreference() and Layout.replace("top") then
+        -- 原生页眉已经关掉，顶栏要占的空间全由这里给：透明层 + 栏高 + 上边距。
         return Screen:scaleBySize(Layout.TRANSPARENT_TOP_HEIGHT)
             + Screen:scaleBySize(Layout.topHeight() + Layout.topMargin())
     end
@@ -248,12 +230,16 @@ function Bars.syncTopMargin(ui)
 end
 
 --- 双栏底栏或更粗的进度条需要比系统状态栏默认更高的容器；只改运行时 footer.height，不写 KOReader 的 container_height。
+--- 文档不适用（PDF / 漫画）时按系统默认高度算：这时月读根本不画栏，
+--- 还按月读底栏的高度撑开只会让内容底下空出一块。
 ---@param footer table ReaderFooter
 ---@return number
 local function bottomNeed(footer)
     local footer_settings = footer.settings
     local base = Screen:scaleBySize((footer_settings and footer_settings.container_height) or 14)
-    if Bars.bottomBarPreference() and Layout.replace("bottom") then
+    local ui = footer.ui
+    if Bars.bottomBarPreference() and Layout.replace("bottom")
+            and (not ui or Bars.bottomVisible(ui)) then
         return math.max(base, Layout.bottomPaintHeight(footer_settings))
     end
     return base
@@ -281,6 +267,15 @@ function Bars.applyPreferences(ui)
     Bars.syncTopMargin(ui)
     Bars.setSystemBottom(ui, Bars.bottomBarPreference())
     Bars.syncBottomHeight(ui)
+    -- ReaderFooter:init 时 ui.view 还没就绪，buildBarWidget 返回 nil，底栏没塞进去。
+    -- 这里 ui.view 已就绪，主动重建一次 footer 容器，把月读底栏换成 footer_content。
+    local footer = ui.view and ui.view.footer
+    if footer and type(footer.updateFooterContainer) == "function" then
+        footer:updateFooterContainer()
+        if type(footer.resetLayout) == "function" then
+            footer:resetLayout(true)
+        end
+    end
 end
 
 --- 顶栏 overlay 是否应绘制（系统 Alt Status Bar 开）。
@@ -293,16 +288,19 @@ function Bars.topVisible(ui)
     if not ui.document or not ui.rolling then
         return false
     end
-    if Layout.transparent("top") then
-        return Bars.topBarPreference()
-    end
-    return ui.document:getHeaderHeight() > 0
+    -- 开了替代才由月读画（此时原生页眉是关的）；没开替代就交给原生页眉自己画。
+    return Bars.topBarPreference() and Layout.replace("top")
 end
 
 --- 底栏 overlay 是否应绘制（系统 ReaderFooter 开）。
+--- 开头那两句和页眉一模一样：月读的栏是给流式排版文档做的，PDF / 漫画既没有
+--- 滚动视图也没有这套分页信息，画上去只会盖住内容。
 ---@param ui table ReaderUI
 ---@return boolean
 function Bars.bottomVisible(ui)
+    if not ui.document or not ui.rolling then
+        return false
+    end
     return ui.view.footer_visible
 end
 
@@ -327,8 +325,9 @@ end
 ---@return number header_h
 ---@return table rect
 local function topRect(ui, x, y)
-    local header_h = Layout.transparent("top") and Screen:scaleBySize(Layout.TRANSPARENT_TOP_HEIGHT)
-        or ui.document:getHeaderHeight()
+    -- 原生页眉已经关闭，不再问 getHeaderHeight()：高度全部由月读自己决定。
+    -- 透明层（TRANSPARENT_TOP_HEIGHT）是栏与屏幕顶之间的留白。
+    local header_h = Screen:scaleBySize(Layout.TRANSPARENT_TOP_HEIGHT)
     -- ReaderView.state.offset 属于文档可视区，不是状态栏几何，不能混进来。
     return header_h, Geom:new{
         x = x,
@@ -398,10 +397,13 @@ local function refreshBars(ui)
         local _header_h, rect = topRect(ui, 0, 0)
         UIManager:setDirty(ui.dialog, "ui", rect)
     end
-    if drawn(ui, "bottom") and hasLiveItems("bottom") then
-        local rect = bottomRect(ui, 0, 0)
-        if rect then
-            UIManager:setDirty(ui.dialog, "ui", rect)
+    -- 底栏是塞进 ReaderFooter 的 widget，数据变了要重建那个 widget 再重绘，
+    -- 单 setDirty 只会把旧内容再画一遍。
+    local footer = ui.view and ui.view.footer
+    if drawn(ui, "bottom") and footer and type(footer.updateFooterContainer) == "function" then
+        footer:updateFooterContainer()
+        if type(footer.refreshFooter) == "function" then
+            footer:refreshFooter(true, false)
         end
     end
 end
@@ -427,6 +429,11 @@ local function bottomTextFace(footer)
     return require("ui/font"):getFace(BAR_FONT, Layout.fontSize("bottom", footer.settings))
 end
 
+-- hijackFooter 里要用到，但它们的定义在下面（buildBarWidget 依赖 liveContext 取上下文），
+-- 先声明，避免闭包里抓到的还是 nil。
+local buildBarWidget
+local liveContext
+
 --- 包装 ReaderFooter：
 --- - 底栏由月读画时禁止切换模式；短按继续交给原生翻页区，兼容把蓝牙按钮转换为屏幕点击的翻页器。
 --- - 长按只有落在底栏矩形内才阻止原生切换：footer 的 hold 触摸区是屏幕底部 1/13 且
@@ -438,47 +445,35 @@ end
 --- ReaderFooter:onReaderReady 会把 updateFooterText 指回原方法，所以包 onUpdateFooter（唯一调用口）。
 ---@param ui table
 local function hijackFooter(ui)
-    local footer = ui.view.footer
-    if footer._book_bars_hijacked then
-        return
-    end
-    -- 原生方法照常调用，只把月读自己的判断经 guard：出错时按「月读没画底栏」退回原生行为。
+    local footer = ui.view and ui.view.footer
+    if not footer or footer._book_bars_hijacked then return end
+
     local function ours(self)
         return Guard.call("bars footer", drawn, self.ui, "bottom")
     end
-    -- 底栏透明：原生栏仍占高度，但不画，免得字透出来叠在月读栏下面。
-    local orig_paint = footer.paintTo
-    footer.paintTo = function(self, bb, x, y)
-        if Layout.transparent("bottom") and ours(self) then
-            return
+
+    -- 翻页 / 滚动时更新 bar 固化的 ctx，让页码、进度跟着变。
+    local function refreshBarCtx(self)
+        local bar = self.footer_content
+        if bar and bar._book_bars_container then
+            bar._ctx = liveContext(self.ui)
         end
-        return orig_paint(self, bb, x, y)
     end
+
     local orig_tap = footer.TapFooter
     footer.TapFooter = function(self, ges)
-        if ours(self) then
-            return false
-        end
+        if ours(self) then return false end
         return orig_tap(self, ges)
     end
+
     local orig_hold = footer.onHoldFooter
     footer.onHoldFooter = function(self, ges)
-        local pos = ges and ges.pos
-        if pos and ours(self) then
-            local rect = bottomRect(self.ui, 0, 0)
-            if rect and pos.x >= rect.x and pos.x < rect.x + rect.w
-                    and pos.y >= rect.y and pos.y < rect.y + rect.h then
-                return true
-            end
-        end
         return orig_hold(self, ges)
     end
+
     local orig_update = footer.onUpdateFooter
     footer.onUpdateFooter = function(self, force_repaint, full_repaint)
-        -- 熄屏中禁止重画：原生 force_repaint 走 widgetRepaint 会直接盖到 screensaver 上。
-        if screensaverActive() then
-            return
-        end
+        if screensaverActive() then return end
         if force_repaint and ours(self) then
             full_repaint = true
         end
@@ -491,26 +486,28 @@ local function hijackFooter(ui)
             return ...
         end)(orig_update(self, force_repaint, full_repaint))
     end
+
+    local orig_page = footer.onPageUpdate
+    footer.onPageUpdate = function(self, pageno, ...)
+        local r = orig_page(self, pageno, ...)
+        if ours(self) then refreshBarCtx(self) end
+        return r
+    end
+
+    local orig_pos = footer.onPosUpdate
+    footer.onPosUpdate = function(self, pos, pageno, ...)
+        local r = orig_pos(self, pos, pageno, ...)
+        if ours(self) then refreshBarCtx(self) end
+        return r
+    end
+
     local orig_toggle = footer.onToggleFooterMode
     footer.onToggleFooterMode = function(self)
         local handled = orig_toggle(self)
         Guard.call("bars save preference", savePreference, "book_reader_bottom_bar", self.view.footer_visible)
         return handled
     end
-    -- 每次重建底栏容器时按当前布局 / 粗细补足高度，避免 resetLayout 后回到系统缺省值。
-    local orig_container = footer.updateFooterContainer
-    if type(orig_container) == "function" then
-        footer.updateFooterContainer = function(self)
-            local footer_settings = self.settings
-            local base = Screen:scaleBySize((footer_settings and footer_settings.container_height) or 14)
-            if ours(self) then
-                self.height = math.max(base, Layout.bottomPaintHeight(footer_settings))
-            else
-                self.height = base
-            end
-            return orig_container(self)
-        end
-    end
+
     footer._book_bars_hijacked = true
 end
 
@@ -557,24 +554,45 @@ function Bars:startClock()
     UIManager:scheduleIn(61 - tonumber(os.date("%S")), tick)
 end
 
---- 当前阅读会话给栏组件用的上下文；章节标题、序号、目录长度同一时刻现算，不混用翻页快照。
+--- 当前阅读会话给栏组件用的上下文。
+--- 页码：章节模式用 Session.bookPages（章节内 / 估算全书页码，和目录一致）；
+--- 整书模式用原生 footer 的 pageno / pages，和原生状态栏同一套编号。
+---@param ui table ReaderUI
 ---@return table|nil
-local function liveContext()
+function liveContext(ui)
     local Session = require("reader.session")
     local cur = Session.current()
-    if not cur then
-        return nil
-    end
+    if not cur then return nil end
     local book = cur.identity.book
     local toc = Session.toc()
     local chapter_page, chapter_pages = Session.chapterPages(cur)
-    local page, total_pages = Session.bookPages(cur)
+
+    local page, total_pages
+    local is_chapter = cur.identity and cur.identity.chapter_idx ~= nil
+    if is_chapter then
+        page, total_pages = Session.bookPages(cur)
+    else
+        local footer = ui and ui.view and ui.view.footer
+        if footer and footer.pageno then
+            page = footer.pageno
+            total_pages = footer.pages
+        elseif ui and ui.document then
+            local doc = ui.document
+            if type(doc.getCurrentPage) == "function" then
+                page = doc:getCurrentPage()
+            end
+            if type(doc.getPageCount) == "function" then
+                total_pages = doc:getPageCount()
+            end
+        end
+    end
+
     return {
         chapter = Session.chapterTitle(cur) or "",
         title = book and book.title or "",
         clock = Bars.timeText(),
         percent = cur.percent,
-        percent_decimals = require("features.bars.layout").percentDecimals(),
+        percent_decimals = Layout.percentDecimals(),
         chapter_idx = Session.chapterIndex(cur) or cur.identity.chapter_idx,
         chapter_count = toc and #toc or nil,
         page = page,
@@ -585,17 +603,66 @@ local function liveContext()
     }
 end
 
+--- 造一条底栏 widget：build 时把 ctx / 字体 / 布局固化下来，之后 paintTo 只画固化的数据。
+--- 塞进 ReaderFooter.footer_content 当原生底栏内容用（替代系统状态栏）。
+--- ui.view / ui.view.footer 未就绪时返回 nil（ReaderFooter:init 阶段会这样）。
+---@param ui table ReaderUI
+---@return table|nil
+function buildBarWidget(ui)
+    local view = ui and ui.view
+    if not view or not view.footer then return nil end
+    local footer = view.footer
+    local bar_h = Layout.bottomPaintHeight(footer.settings)
+    local self = Widget:new{
+        dimen = Geom:new{
+            w = Screen:getWidth(),
+            h = math.max(1, bar_h),
+        },
+    }
+    self._ui = ui
+    self._footer = footer
+    self._ctx = liveContext(ui)
+    self._icons = Layout.icons()
+    self._layout = Layout.get("bottom")
+    self._face = bottomTextFace(footer)
+    self._bottom_padding = footer.bottom_padding or 0
+
+    function self:paintTo(bb, x, y)
+        local ctx = self._ctx
+        if not ctx then return end
+        local Items = require("features.bars.items")
+        local cache = { widgets = Bars._paint_widgets, keys = Bars._paint_widget_keys }
+        local margin = Screen:scaleBySize(Layout.BAR_HORIZONTAL_PADDING)
+        if Layout.divider("bottom") then
+            bb:paintRect(x, y, self.dimen.w, 1, Blitbuffer.COLOR_BLACK)
+        end
+        local pad = Screen:scaleBySize(BOTTOM_CONTENT_INSET) + self._bottom_padding
+        local paint_h = Layout.stackedBottom(self._layout) and self.dimen.h
+            or math.max(1, self.dimen.h - pad)
+        Items.paint(bb, x + margin, y, math.max(1, self.dimen.w - margin * 2), paint_h,
+            self._layout, ctx, {
+                face = self._face,
+                fgcolor = Blitbuffer.COLOR_BLACK,
+                cache = cache,
+                stacked = Layout.stackedBottom(self._layout),
+                prefix = "bottom:", icons = self._icons,
+            })
+    end
+
+    return self
+end
+
 --- 绘制顶条 / 底条叠加层；替代开关关掉时不画，露出系统原栏。
 ---@param bb any blitbuffer
 ---@param x number ReaderView 原点
 ---@param y number
 local function paint(self, bb, x, y)
     local ui = self.ui
-    local top, bottom = drawn(ui, "top"), drawn(ui, "bottom")
-    if not top and not bottom then
+    -- 底栏已经做成 widget 塞进 ReaderFooter.footer_content（见 hijackFooter），这里只管顶栏。
+    if not drawn(ui, "top") then
         return
     end
-    local ctx = liveContext()
+    local ctx = liveContext(ui)
     if not ctx then
         return
     end
@@ -604,57 +671,26 @@ local function paint(self, bb, x, y)
     local cache = { widgets = Bars._paint_widgets, keys = Bars._paint_widget_keys }
     local icons = Layout.icons()
 
-    if top then
-        local header_h, rect = topRect(ui, x, y)
-        if not Layout.transparent("top") then bb:paintRect(rect.x, rect.y, rect.w, rect.h, bg) end
-        if Layout.divider("top") then
-            bb:paintRect(rect.x, rect.y + rect.h - 1, rect.w, 1, Blitbuffer.COLOR_BLACK)
-        end
-        local margin = Screen:scaleBySize(Layout.BAR_HORIZONTAL_PADDING)
-        local top_margin = Screen:scaleBySize(Layout.topMargin())
-        Items.paint(
-            bb, rect.x + margin, rect.y + top_margin, math.max(1, rect.w - margin * 2), rect.h - top_margin,
-            Layout.get("top"), ctx, {
-                face = topTextFace(ui.view.footer, header_h),
-                fgcolor = Blitbuffer.COLOR_BLACK,
-                cache = cache,
-                prefix = "top:",
-                icons = icons,
-                stacked = false,
-            }
-        )
-        -- ReaderView 先画书签折角再画扩展层；额外顶栏高度会盖住折角，需恢复到最上层。
-        if ui.view.dogear_visible then ui.view.dogear:paintTo(bb, x, y) end
+    local header_h, rect = topRect(ui, x, y)
+    if not Layout.transparent("top") then bb:paintRect(rect.x, rect.y, rect.w, rect.h, bg) end
+    if Layout.divider("top") then
+        bb:paintRect(rect.x, rect.y + rect.h - 1, rect.w, 1, Blitbuffer.COLOR_BLACK)
     end
-
-    local rect = bottom and bottomRect(ui, x, y)
-    if rect then
-        local footer = ui.view.footer
-        if not Layout.transparent("bottom") then bb:paintRect(rect.x, rect.y, rect.w, rect.h, bg) end
-        if Layout.divider("bottom") then
-            bb:paintRect(rect.x, rect.y, rect.w, 1, Blitbuffer.COLOR_BLACK)
-        end
-        -- 与顶栏同一固定水平留白。不用 ReaderFooter 的 horizontal_margin + progress_margin_width：
-        -- 两者叠加约 20px，progress_margin_width 还可能跟随书籍页边距，Android 缺省值又被再缩放一次。
-        local margin = Screen:scaleBySize(Layout.BAR_HORIZONTAL_PADDING)
-        local pad = Screen:scaleBySize(BOTTOM_CONTENT_INSET) + (footer.bottom_padding or 0)
-        local layout = Layout.get("bottom")
-        -- 上下两行时把整段 overlay 交给绘制，两行紧凑块贴底；单行仍扣掉底部内缩和 Bottom margin。
-        local paint_h = Layout.stackedBottom(layout) and rect.h or math.max(1, rect.h - pad)
-        Items.paint(
-            bb, rect.x + margin, rect.y, math.max(1, rect.w - margin * 2),
-            paint_h,
-            layout, ctx, {
-                face = bottomTextFace(footer),
-                fgcolor = Blitbuffer.COLOR_BLACK,
-                cache = cache,
-                -- 不传 bar_h：高度走 Layout.progressBarHeight（用户粗细或主题）。ReaderFooter.progress_bar.height 在
-                -- KOReader 底栏「显示进度条」关掉时被 resetLayout 置 0，复用它会让进度条开着却画不出来。
-                prefix = "bottom:",
-                icons = icons,
-            }
-        )
-    end
+    local margin = Screen:scaleBySize(Layout.BAR_HORIZONTAL_PADDING)
+    local top_margin = Screen:scaleBySize(Layout.topMargin())
+    Items.paint(
+        bb, rect.x + margin, rect.y + top_margin, math.max(1, rect.w - margin * 2), rect.h - top_margin,
+        Layout.get("top"), ctx, {
+            face = topTextFace(ui.view.footer, header_h),
+            fgcolor = Blitbuffer.COLOR_BLACK,
+            cache = cache,
+            prefix = "top:",
+            icons = icons,
+            stacked = false,
+        }
+    )
+    -- ReaderView 先画书签折角再画扩展层；额外顶栏高度会盖住折角，需恢复到最上层。
+    if ui.view.dogear_visible then ui.view.dogear:paintTo(bb, x, y) end
 end
 
 --- ReaderView 每次重绘都调；经 guard 隔离，画坏了只丢状态栏，不带崩阅读页。
@@ -662,6 +698,9 @@ end
 ---@param x number
 ---@param y number
 function Bars:paintTo(bb, x, y)
+    -- 只画在真实屏幕上。页面预览（缩略图）是把页面渲染到离屏缓冲再缩小，
+    -- 那上面不画栏：否则栏的白底会盖进缩略图，预览就成了一片空白。
+    if bb ~= Screen.bb then return end
     Guard.paint("bars.paintTo", paint, self, bb, x, y)
 end
 
@@ -713,5 +752,78 @@ end
 local Ext = require("utils.extension")
 Ext.add("reader.doc_settings", function(doc_settings, document) return Bars.injectStatusLine(doc_settings, document) end)
 Ext.add("reader.preferences", function(ui) return Bars.applyPreferences(ui) end)
+
+-- ============================================================
+-- 类级 patch：ReaderFooter:updateFooterContainer + resetLayout
+-- 必须在 ReaderFooter:init 之前生效，模块加载时就 patch 类。
+--
+-- 语义：月读 bar 是"替代系统底栏"的一套 UI。
+--   Layout.replace("bottom") == true  → footer_content = 月读 bar，原生状态栏不显示；
+--   Layout.replace("bottom") == false → 完全走原生，patch 直接 return，不碰任何字段。
+-- ============================================================
+
+local ReaderFooter = require("apps/reader/modules/readerfooter")
+if not ReaderFooter._book_bars_class_patched then
+    ReaderFooter._book_bars_class_patched = true
+
+    --- 现在该由月读画底栏吗。文档适不适合和页眉同一套判断（Bars.bottomVisible
+    --- 内部走 ui.rolling，PDF / 漫画没有滚动视图）：不适合就完全交回原生，
+    --- 不能先把 bar 塞进 footer_content，那样关书前再改主意也晚了。
+    ---@param footer table ReaderFooter
+    ---@return boolean
+    local function shouldReplace(footer)
+        if not (Bars.bottomBarPreference() and Layout.replace("bottom")) then return false end
+        local ui = footer and footer.ui
+        if not ui then return true end
+        return Bars.bottomVisible(ui)
+    end
+
+    local orig_updateFooterContainer = ReaderFooter.updateFooterContainer
+    function ReaderFooter:updateFooterContainer()
+        -- 不替代系统底栏：完全走原生，patch 不干预。
+        if not shouldReplace(self) then
+            return orig_updateFooterContainer(self)
+        end
+
+        orig_updateFooterContainer(self)
+
+        local ui = self.ui
+        if not ui then return end
+
+        local bar = buildBarWidget(ui)
+        if bar then
+            self.footer_content = bar
+            self.footer_content._book_bars_container = true
+            self.footer_positioner[1] = self.footer_content
+        end
+    end
+
+    local orig_resetLayout = ReaderFooter.resetLayout
+    function ReaderFooter:resetLayout(force_reset)
+        -- 不替代系统底栏：完全走原生。
+        if not shouldReplace(self) then
+            return orig_resetLayout(self, force_reset)
+        end
+
+        orig_resetLayout(self, force_reset)
+
+        local fc = self.footer_content
+        if not (fc and fc._book_bars_container) then return end
+        if fc._book_bars_rebuilding then return end
+
+        local ui = self.ui
+        if not ui then return end
+
+        fc._book_bars_rebuilding = true
+        local bar = buildBarWidget(ui)
+        if bar then
+            self.footer_content = bar
+            self.footer_content._book_bars_container = true
+            self.footer_positioner[1] = self.footer_content
+            self.dimen = self.footer_positioner:getSize()
+        end
+        fc._book_bars_rebuilding = nil
+    end
+end
 
 return Bars

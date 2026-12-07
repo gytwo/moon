@@ -61,15 +61,24 @@ local function infoItems(book, owner)
     local added = tonumber(book.inserted_at) or 0
     local m = book.meta or {}
     local items = {}
+    -- 语言码取主码再查表：源可能给 zh_wr / zh-wr / zh_CN 这类完整标记，
+    -- 直接拿去查表查不到就会把整串原样显示出来。
+    local lang = type(m.language) == "string" and m.language:lower():match("^%a+") or nil
+    if lang and #lang > 3 then lang = nil end
+    local lang_text = lang and ({ zh = _("中文"), en = _("英文"), ja = _("日文") })[lang] or lang or m.language
     for _idx, item in ipairs({
         { _("来源"), sid == "zlib" and _("Z站") or sid == "opds" and _("OPDS")
             or sid and ((require("source.registry").meta(sid) or {}).name or sid) },
+        -- 聚合类书源（一本书来自它背后的某个平台，如书山聚合 → 番茄小说 / QQ阅读）：
+        -- 按约定把平台名放在 meta.source.platform 里，有就多显示一行。
+        { _("平台"), type(m.source) == "table" and type(m.source.platform) == "string"
+            and m.source.platform or nil },
         { _("状态"), m.status },
         { _("标签"), m.tags, true, true },
         { _("格式"), format and format:upper() },
         { _("大小"), size and size > 0 and require("util").getFriendlySize(size) },
         { _("加入"), added > 0 and os.date("%Y-%m-%d", added) },
-        { _("语言"), m.language and ({ zh = _("中文"), en = _("英文"), ja = _("日文") })[m.language] or m.language },
+        { _("语言"), lang_text },
         { "ISBN", m.isbn },
         { _("路径"), path, true, true },
     }) do
@@ -254,7 +263,13 @@ function Detail:buildHead(w, owner, primary)
 
     local sw = math.max(1, w - cw - gap)
     local small = Theme.px(t.space.xs)
-    local author = Book.author(book)
+    -- 本地源作者 / 系列 / 分类都在 book_terms 里（一本书可能属于多个分类），
+    -- 合并三层后按「、」或「；」拼成一行；其它源仍读单值列。
+    local TermsDB = require("book.terms_db")
+    local is_local = book.source_id == "local"
+    local author = is_local
+        and (TermsDB.getTermsText(book.source_id, book.stable_id, "author", "、") or Book.author(book))
+        or Book.author(book)
     local top = VerticalGroup:new{
         align = "left",
         Text.box("title", Book.title(book), sw, { max_lines = 3, transparent = true }),
@@ -262,8 +277,12 @@ function Detail:buildHead(w, owner, primary)
         Text.line("body", author ~= "" and author or _("未知作者"), { width = sw }),
     }
     local tags = {}
-    if book.series and book.series ~= "" then tags[#tags + 1] = book.series end
-    if book.category and book.category ~= "" then tags[#tags + 1] = (book.category:gsub("[,\n]+", " · ")) end
+    local series_text = is_local and TermsDB.getTermsText(book.source_id, book.stable_id, "series")
+        or (book.series and book.series ~= "" and book.series or nil)
+    if series_text then tags[#tags + 1] = series_text end
+    local category_text = is_local and TermsDB.getTermsText(book.source_id, book.stable_id, "category")
+        or (book.category and book.category ~= "" and book.category or nil)
+    if category_text then tags[#tags + 1] = category_text end
     local m = book.meta or {}
     if m.tags and m.tags ~= "" then tags[#tags + 1] = m.tags end
     local pub = {}

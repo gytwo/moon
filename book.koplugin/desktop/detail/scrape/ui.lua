@@ -53,20 +53,56 @@ local function saveCover(identity, url, headers, done)
     end)
 end
 
+--- 多值字段展示成一行：分类 / 标签本来就是数组，一本书可能同时属于多个类别。
+---@param v string|string[]|nil
+---@return string
+local function asText(v)
+    if type(v) == "table" then return Text.trim(table.concat(v, "、")) end
+    return Text.trim(tostring(v or ""))
+end
+
+--- 浏览器各平台返回的单值分类 → 数组。分隔符在 book.terms_db.splitTerms 里统一处理，
+--- 这里只负责把「字符串 / 数组」两种形态都收成字符串交给它。
+---@param v string|string[]|nil
+---@return string[]|nil
+local function asTerms(v)
+    if type(v) == "table" then
+        local out = {}
+        for _idx, item in ipairs(v) do
+            item = Text.trim(tostring(item or ""))
+            if item ~= "" then out[#out + 1] = item end
+        end
+        return #out > 0 and out or nil
+    end
+    if type(v) ~= "string" or Text.trim(v) == "" then return nil end
+    return require("book.terms_db").splitTerms(v)
+end
+
 --- 刮削能改的字段（顺序即预览顺序）。old 取库里现值，new 取结果；same 判「实质没变」。
+--- old_text / new_text 用于多值字段：值是数组时按「、」拼成一行展示。
 local function digits(v) return (v:gsub("[^%dXx]", "")):upper() end
 local function year(v) return v:match("^%d%d%d%d") or v end
 local FIELDS = {
     { key = "title", label = _("书名"), old = function(b) return b.title end, new = function(r) return r.title end },
     { key = "author", label = _("作者"), old = function(b) return b.authors end, new = function(r) return r.author end },
     { key = "intro", label = _("简介"), old = function(b) return b.intro end, new = function(r) return r.intro end },
+    -- 在线书的书架分类常常是空的（番茄的 book.category 只来自自定义分组），
+    -- 平台的题材是唯一能补上它的来源，所以刮削要能写。豆瓣/起点/长佩/潇湘还给一串关键词。
+    { key = "category", label = _("分类"),
+        old = function(b) return b.category end, old_text = function(b) return asText(b.category) end,
+        new = function(r) return r.category end, new_text = function(r) return asText(r.category) end },
     { key = "series", label = _("系列"), old = function(b) return b.series end, new = function(r) return r.series end },
+    { key = "series_index", label = _("系列序号"),
+        old = function(b) return b.meta and b.meta.series_index end,
+        new = function(r) return r.series_index end },
     { key = "publisher", label = _("出版社"), old = function(b) return b.meta.publisher end,
         new = function(r) return r.publisher end },
     { key = "year", label = _("出版年份"), old = function(b) return b.meta.published end,
         new = function(r) return r.year end, norm = year },
     { key = "isbn", label = "ISBN", old = function(b) return b.meta.isbn end,
         new = function(r) return r.isbn end, norm = digits },
+    { key = "language", label = _("语言"), old = function(b) return b.meta.language end,
+        new = function(r) return r.language end },
     { key = "rating", label = _("评分"),
         old = function(b) return b.meta.rating and string.format("%.1f", b.meta.rating.score) or "" end,
         new = function(r) return r.rating end },
@@ -96,7 +132,8 @@ local function diff(existing, result)
     book.meta = book.meta or {}
     local out = {}
     for _idx, f in ipairs(FIELDS) do
-        local old, new = Text.trim(tostring(f.old(book) or "")), Text.trim(tostring(f.new(result) or ""))
+        local old = Text.trim(f.old_text and f.old_text(book) or tostring(f.old(book) or ""))
+        local new = Text.trim(f.new_text and f.new_text(result) or tostring(f.new(result) or ""))
         local norm = f.norm or function(v) return v end
         if new ~= "" and norm(old) ~= norm(new) then
             out[#out + 1] = { key = f.key, label = f.label, old = old, new = new }
@@ -114,7 +151,8 @@ end
 ---@param pick table<string, boolean>
 ---@param done fun(err: string|nil)
 local function applyResult(identity, result, pick, done)
-    -- 分类归本地目录/用户，刮削只补元数据，不覆盖
+    -- 分类以前一律保留旧值（「归本地目录/用户」）。但在线书的分类往往只来自平台题材，
+    -- 书架上本来就没有，不让写就永远补不上。现在只在用户勾选时覆盖。
     local existing = BookDB.get(identity.source_id, identity.stable_id) or {}
     local function chosen(key, new, old)
         if pick[key] then return new end
@@ -126,19 +164,37 @@ local function applyResult(identity, result, pick, done)
         title = chosen("title", result.title, existing.title or result.title),
         authors = chosen("author", result.author, existing.authors),
         intro = chosen("intro", result.intro, existing.intro),
-        category = existing.category,
+        -- 多值字段落库时拼成一行（books.category 是单列），完整数组交给 book_terms。
+        category = chosen("category", asText(result.category), existing.category),
         series = chosen("series", result.series, existing.series),
         md5 = existing.md5,
         meta = {
             publisher = chosen("publisher", result.publisher),
             published = chosen("year", result.year),
             isbn = chosen("isbn", result.isbn),
+            language = chosen("language", result.language),
+            series_index = pick.series_index and tonumber(result.series_index) or nil,
             rating = pick.rating and { score = tonumber(result.rating), by = result.source } or nil,
         },
     })
     if not ok then
         done(_("元数据更新失败"))
         return
+    end
+    -- 本地源的多值维度同步进 book_terms（user 层）：分类 / 系列 / 作者都可能是
+    -- 逗号、分号、顿号分隔的多个值，只写单列会让按分类筛选漏掉这一本。
+    -- 在线源只有一个来源，单列就是全部，不需要这份派生表。
+    if identity.source_id == "local" then
+        local TermsDB = require("book.terms_db")
+        if pick.author then
+            TermsDB.setTermsFromString(identity.source_id, identity.stable_id, "author", asText(result.author), "user")
+        end
+        if pick.series then
+            TermsDB.setTermsFromString(identity.source_id, identity.stable_id, "series", asText(result.series), "user")
+        end
+        if pick.category then
+            TermsDB.setTerms(identity.source_id, identity.stable_id, "category", asTerms(result.category), "user")
+        end
     end
     local function finish()
         require("source.registry").resolve(identity.source_id):onEvent("book_meta_changed", {

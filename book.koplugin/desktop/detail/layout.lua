@@ -22,12 +22,19 @@ local ACTIONS = {
     scrape = "startScrape",
     download = "chooseCacheRange",
     download_book = "downloadBook",
+    export_epub = "exportEpub",
+    refresh_meta = "refreshMeta",
+    quickui_meta = "quickuiEditMeta",
+    cl_upload_meta = "cloudLibraryUploadMeta",
+    cl_download_meta = "cloudLibraryDownloadMeta",
+    cl_upload_book = "cloudLibraryUploadBook",
     read = "toggleRead",
     unread = "toggleRead",
     clear_cache = "clearCache",
     restore = "restore",
     delete = "deleteBook",
     volumes = "chooseVolume",
+    toc = "showToc",
     reviews = "showReviews",
 }
 
@@ -40,7 +47,18 @@ local function showTools(self, tools, anchor)
     local items = {}
     for i, def in ipairs(tools) do
         local method = ACTIONS[def.id]
-        items[i] = { icon = def.icon, text = def.text, callback = function() self[method](self) end }
+        items[i] = { icon = def.icon, text = def.text, callback = function()
+            -- 书城的主按钮（加入书库 / 开始阅读）自带 callback，直接调。
+            if type(def.callback) == "function" then return def.callback() end
+            -- 外部插件（QuickUI / CloudLibrary）的动作可能随版本消失，方法不存在时
+            -- 别让 self[method] 抛 nil 调用把整个菜单连带打崩。
+            local fn = method and self[method]
+            if type(fn) ~= "function" then
+                require("ui.themes.widgets.toast"):new{ text = _("该操作不可用"), timeout = 2 }:show()
+                return
+            end
+            return fn(self)
+        end }
     end
     List:new{ centered = true, inner_width = Theme.px(MENU_W), anchor = anchor, items = items }:show()
 end
@@ -52,30 +70,51 @@ function Detail:showMenu(tools)
     showTools(self, tools, { x = self.dimen.w - slot, y = 0, w = slot, h = TitleBar.height() })
 end
 
---- 不开详情页，直接弹详情页右上角同一份菜单（书库「更多」用）。
+--- 不开详情页，直接弹详情页同一份按钮（书库 / 书城的「更多」与长按都用它）。
 --- 宿主只带动作要用的字段；没有详情页可关 / 可重画，改动后重建桌面。
 ---@param desktop table BookDesktop
 ---@param book table
 ---@param anchor table 触发按钮的矩形
-function Detail.openMenu(desktop, book, anchor)
+---@param origin "store"|"library"|nil 从哪一页来的，决定用哪套按钮；缺省 library
+function Detail.openMenu(desktop, book, anchor, origin)
+    origin = origin or "library"
     local owner = bookOwnerSource(book, desktop.source)
     -- 菜单只要「选择卷」入口：只读目录元信息，不做续读目标的全量扫描。
     local meta = owner and owner.readingTarget and owner:readingTarget(book, { meta_only = true }) or nil
-    local tools = Detail.actionPlan(book, owner, meta)
-    if #tools == 0 then return end
     local function rebuild()
         desktop:onEvent("detail_dirty")
         if desktop.tab ~= "home" then desktop:updateView() end
         UIManager:setDirty(desktop, "ui")
     end
     local host = setmetatable({
-        book = book, plugin = desktop.plugin, source = desktop.source, desktop = desktop, origin = "library",
+        book = book, plugin = desktop.plugin, source = desktop.source, desktop = desktop, origin = origin,
+        closed = false,
         close = rebuild,
+        -- 详情页专用：动作里会调 self:refresh() 重画自己，宿主上没有这块视图
+        -- （没有 theme / dimen），换成重建桌面，否则 updateView 里 self.dimen 直接崩。
+        refresh = rebuild,
+        updateView = rebuild,
         reload = function()
             desktop:onEvent("shelf_changed")
             rebuild()
         end,
     }, { __index = Detail })
+    -- 按钮集合和点进详情页看到的完全一致：书城页用 storePrimary（加入书库 / 开始阅读 /
+    -- 导出 EPUB），书库用 actionPlan（编辑 / 刮削 / 下载…）。主按钮自带 callback，放最前面。
+    local tools
+    if origin == "store" then
+        local primary, store_tools = host:storePrimary()
+        tools = {}
+        if primary then
+            tools[#tools + 1] = {
+                id = primary.id, icon = primary.icon, text = primary.text, callback = primary.callback,
+            }
+        end
+        for _idx, tool in ipairs(store_tools or {}) do tools[#tools + 1] = tool end
+    else
+        tools = Detail.actionPlan(book, owner, meta)
+    end
+    if #tools == 0 then return end
     showTools(host, tools, anchor)
 end
 
@@ -86,7 +125,8 @@ function Detail:updateView()
     local owner = bookOwnerSource(self.book, self.source)
     local tools, primary = {}, nil
     if self.origin == "store" then
-        primary = self:storePrimary()
+        -- 书城页也有「⋯」：属主源能按章缓存时给「导出 EPUB」。
+        primary, tools = self:storePrimary()
     else
         tools, primary = Detail.actionPlan(self.book, owner, self:readingTarget() or false)
         if primary then primary.callback = function() self:openBook() end end

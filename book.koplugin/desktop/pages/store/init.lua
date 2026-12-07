@@ -119,10 +119,12 @@ function Store:listable()
     return provider and provider.store and provider or nil
 end
 
---- 工具条下要画的 chip 分组；搜索中不显示。
+--- 工具条下要画的 chip 分组。
+--- 搜索中也保留：源可能是按平台搜的（如书山），点一下页签就等于退出搜索、
+--- 回到那个平台 / 分类浏览 —— 否则用户只能再点搜索按钮、清空输入框才能退出。
 ---@return table[]
 function Store:chipGroups()
-    return not self.search and self.groups or {}
+    return self.groups or {}
 end
 
 --- 设置开启且不是混合模式时，把书城来源改成当前书源。
@@ -255,6 +257,8 @@ function Store:build(ctx, state, opts)
     end
     opts.groups = self:chipGroups()
     opts.on_chip = function(id)
+        -- 点页签即退出搜索态，回到该平台 / 分类的浏览。
+        self.search = nil
         self.node = id
         self:browse()
     end
@@ -272,6 +276,11 @@ function Store:build(ctx, state, opts)
         else
             require("desktop.detail").open(self.desktop, "store", item)
         end
+    end
+    -- 长按直接弹详情页那份按钮，省去点进详情这一步。
+    opts.on_hold = function(item, dimen)
+        if item.feed then return end
+        require("desktop.detail").openMenu(self.desktop, item, dimen, "store")
     end
     opts.on_back = #self.trail > 0 and function()
         self:browse(function(trail) trail[#trail] = nil end)

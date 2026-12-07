@@ -69,11 +69,41 @@ local function settingTab(menu)
     end
 end
 
+--- 阅读页里打开「阅读背景」：复用外观设置页那一份 readerSections，不另写 UI。
+--- 叠层只用到 desktop 的 settings_overlay / closed 两个字段，这里给个最小宿主。
+---@param ui table|nil
+local function openReaderWallpaper(ui)
+    require("desktop.pages.setting.overlay").open({ settings_overlay = nil, closed = false }, {
+        title = _("阅读背景"),
+        docs = "/manual/appearance/wallpaper",
+        sections = function()
+            return require("features.wallpaper.page").readerSections(nil)
+        end,
+        on_close = function()
+            -- 关掉设置页后重铺一次阅读壁纸并刷阅读视图，改完立刻能看到效果。
+            local ReaderUI = package.loaded["apps/reader/readerui"]
+            local ru = ReaderUI and ReaderUI.instance
+            if ru and ru.book and ru.document and not ru.tearing_down then
+                require("features.wallpaper").onReaderReady(ru.book)
+            end
+            if ui then UIManager:setDirty(ui.dialog, "ui") end
+        end,
+    })
+end
+
 --- 生成 Book 阅读显示设置菜单项列表。
 ---@param ui table|nil
 ---@return table[]
 local function settingsItems(ui)
     return {
+        {
+            id = "book_reader_wallpaper",
+            text = _("阅读背景"),
+            callback = function(menu)
+                if menu then menu:closeMenu() end
+                UIManager:nextTick(function() openReaderWallpaper(ui) end)
+            end,
+        },
         {
             id = "book_reader_save_default",
             text = _("保存当前配置为默认配置"),

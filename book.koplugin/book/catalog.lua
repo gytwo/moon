@@ -516,17 +516,33 @@ function Catalog.listBooks(source_id, opts)
         where = where .. " AND b.source_id=?"
         args[#args + 1] = opts.source_id
     end
+    -- 一律走 book_terms 多值表：一本书的分类 / 系列 / 作者都可能不止一个
+    -- （本地源按目录结构、在线聚合源按平台 + 多个标签、微信按书架分组写入）。
+    -- 只拿单列做等值匹配时，`category='传统玄幻,玄幻'` 的书点「玄幻」筛不到，
+    -- 而计数走的是多值表会算进去 —— 出现「显示 2 本、点进去 0 本」。
+    local TermsDB = require("book.terms_db")
+    -- 分类 / 系列 / 作者都按多值表匹配；值可以是数组（多选）或单串（分组页签点进来）。
+    ---@param kind "category"|"series"|"author"
+    ---@param value any
+    local function termClause(kind, value)
+        if type(value) == "table" then
+            return TermsDB.existsAnyClause(kind, value, "b", args)
+        end
+        if value ~= "" then return TermsDB.existsClause(kind, value, "b", args) end
+        return nil
+    end
+
     if opts.uncategorized then
-        where = where .. " AND (b.category IS NULL OR b.category='')"
-    elseif opts.category and opts.category ~= "" then
-        where = where .. " AND b.category=?"
-        args[#args + 1] = opts.category
+        where = where .. " AND " .. TermsDB.notExistsClause("category", "b")
+    elseif opts.category then
+        local clause = termClause("category", opts.category)
+        if clause then where = where .. " AND " .. clause end
     end
     if opts.unseries then
-        where = where .. " AND (b.series IS NULL OR b.series='')"
-    elseif opts.series and opts.series ~= "" then
-        where = where .. " AND b.series=?"
-        args[#args + 1] = opts.series
+        where = where .. " AND " .. TermsDB.notExistsClause("series", "b")
+    elseif opts.series then
+        local clause = termClause("series", opts.series)
+        if clause then where = where .. " AND " .. clause end
     end
     if type(opts.dir) == "string" and opts.dir ~= "" then
         -- 只取该目录下直接放的书；substr 按字符计，前缀长度也要按字符数。
@@ -545,10 +561,12 @@ function Catalog.listBooks(source_id, opts)
         end
     end
     if opts.unauthor then
-        where = where .. " AND (b.authors IS NULL OR b.authors='')"
+        where = where .. " AND " .. TermsDB.notExistsClause("author", "b")
     elseif opts.author and opts.author ~= "" then
-        where = where .. " AND b.authors=?"
-        args[#args + 1] = opts.author
+        -- 一本书可以有多个作者，book_terms 里按 author 一词一行存。
+        -- 注意上头的 ~= ""：调用方没有作者过滤时会传空串，Lua 里空串是 truthy。
+        local clause = termClause("author", opts.author)
+        if clause then where = where .. " AND " .. clause end
     end
     if opts.search and opts.search ~= "" then
         where = where .. [[ AND (b.title LIKE ? ESCAPE '\' OR b.authors LIKE ? ESCAPE '\' OR b.stable_id LIKE ? ESCAPE '\')]]
@@ -723,12 +741,16 @@ function Catalog.folderPageAsync(source_id, opts, cb)
         qargs[#qargs + 1] = prefix
         push(root_args)
         qargs[#qargs + 1] = prefix .. "\255"
-        -- 顺带取 stable_id / cover / 最近阅读时间，给没约定封面的文件夹挑最近读过的书封面。
+        -- 顺带取 cover / 最近阅读时间，给没约定封面的文件夹挑最近读过的书封面。
+        -- ⚠️ 这里不能用 MAX()：它是聚合函数，没有 GROUP BY 时整张结果会被压成一行，
+        -- 子文件夹统计就只剩第一条路径（文件夹全都消失了）。改用相关的标量子查询，
+        -- 一行一本书，文件夹按路径前缀聚合才有意义。
         local result, nrows = DB.query(
             "SELECT " .. expr .. ", books.stable_id, books.cover,"
-                .. " MAX(COALESCE(p.updated_at, 0), books.read_at)"
-                .. " FROM books LEFT JOIN pending_progress p"
-                .. " ON p.source_id=books.source_id AND p.stable_id=books.stable_id"
+                .. " (SELECT MAX(pp.updated_at) FROM pending_progress pp"
+                .. " WHERE pp.source_id=books.source_id AND pp.stable_id=books.stable_id),"
+                .. " books.read_at"
+                .. " FROM books"
                 .. " WHERE " .. where
                 .. " AND books.source_id='local' AND books.deleted=0 AND books.hidden=0"
                 .. " AND " .. expr .. ">=? AND " .. expr .. "<?;",
@@ -742,7 +764,8 @@ function Catalog.folderPageAsync(source_id, opts, cb)
                 counts[name] = (counts[name] or 0) + 1
                 local cover = folderBookCover(result[2][i], result[3][i])
                 if cover then
-                    local at = tonumber(result[4][i]) or 0
+                    -- 最近阅读时间取「进度更新时间」与「书行 read_at」里较晚的那个。
+                    local at = math.max(tonumber(result[4][i]) or 0, tonumber(result[5][i]) or 0)
                     local cur = recent[name]
                     if not cur or at > cur.at then
                         recent[name] = { at = at, cover = cover }
@@ -798,7 +821,11 @@ end
 function Catalog.groupCountsAsync(source_id, column, cb, with_covers)
     return deferScoped(source_id, cb, function(scope)
         local BookDB = require("book.books_db")
-        local rows = BookDB.countsBy(column, scope)
+        -- 一律走 book_terms：一本书的分类 / 系列 / 作者都可能是多个值（本地源按目录结构、
+        -- 在线聚合源按平台 + 多个标签写入），按单值列 GROUP BY 会把「传统玄幻,玄幻」
+        -- 当成一个桶。TermsDB.countsBy 是 JOIN books 查的，没有术语行的书它会补空桶。
+        local rows = require("book.terms_db").countsBy(column, scope)
+        if not rows then rows = BookDB.countsBy(column, scope) end
         if with_covers then
             local samples = BookDB.samplesBy(column, scope, 3)
             for i = 1, #rows do
@@ -807,6 +834,18 @@ function Catalog.groupCountsAsync(source_id, column, cb, with_covers)
         end
         cb(rows)
     end)
+end
+
+--- 一列的分组计数（同步版）。已解析好 scope 时用，避免为了下拉再走一遍 deferScoped。
+--- 一律走 book_terms（一本书的分类 / 系列可能是多个值）；没有术语行时退回单值列。
+---@param scope string|string[]
+---@param column "authors"|"series"|"category"
+---@return table[]|nil 行带 [column] 与 count
+function Catalog.groupCounts(scope, column)
+    if not validScope(scope) then return nil end
+    local rows = require("book.terms_db").countsBy(column, scope)
+    if rows then return rows end
+    return require("book.books_db").countsBy(column, scope)
 end
 
 --- 状态筛选下拉用的计数（阅读状态 / 已下载 / 隐藏 / 混合时各源）。
@@ -821,6 +860,13 @@ function Catalog.filtersAsync(source_id, cb)
             read_counts = BookDB.readStatusCountsBySource(scope),
             downloaded_count = BookDB.downloadedCountBySource(scope, chapterSources()),
             hidden_count = BookDB.hiddenCountBySource(scope),
+            -- 系列 / 标签下拉用的计数。本地源走 book_terms（多值维度，一本书可能占
+            -- 多个桶），其它源仍是单值列。
+            series_counts = Catalog.groupCounts(scope, "series"),
+            tag_counts = Catalog.groupCounts(scope, "category"),
+            -- 用 author 而不是 authors：countsBy 把列名直接当每行的字段名，
+            -- 下拉那边按 row.author 取值（COLUMN_KIND 两个名字都认）。
+            author_counts = Catalog.groupCounts(scope, "author"),
         }
         -- 仅多源混合时给出源分组；顺序跟已启用列表，册数来自聚合。
         if type(scope) == "table" then

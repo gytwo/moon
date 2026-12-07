@@ -18,6 +18,9 @@ local trim = Text.trim
 
 local SEARCH_URL = "https://www.douban.com/search"
 
+--- 补详情页的结果条数上限。每条一次请求，豆瓣要限速，取前几条足够。
+local DETAIL_LIMIT = 5
+
 --- 豆瓣图片 CDN 防盗链：不带 Referer 一律 418，带上才给图。
 --- 跟着结果走，显示封面和刮削落盘用同一份头。
 local COVER_HEADERS = {
@@ -157,6 +160,133 @@ local function parseBlock(block, query)
     }
 end
 
+--- 详情页 #info 区块里的一行：「丛书: 银河帝国」。
+---@param block string
+---@return table<string, string> 标签 → 值
+local function parseInfoBlock(block)
+    local out = {}
+    if type(block) ~= "string" or block == "" then return out end
+    -- 每条是 <span class="pl">标签:</span> 值<br/>
+    for label, rest in block:gmatch('<span class="pl">([^<]+)</span>(.-)<br%s*/?>') do
+        label = Text.trim(label:gsub("[:：]%s*$", ""))
+        local value = Text.stripHtml(rest or "")
+        value = Text.trim(Text.xmlDecode(value):gsub("^[:：%s]+", ""))
+        if label ~= "" and value ~= "" and not out[label] then out[label] = value end
+    end
+    return out
+end
+
+--- 详情页解析：补搜索结果页拿不到的字段。
+--- 系列、分类标签（关键词数组）、ISBN、语言、完整简介、评分都只在详情页有。
+---@param html string
+---@param subject_id string
+---@param base table|nil 搜索结果行，作为兜底
+---@return table
+local function parseDetail(html, subject_id, base)
+    base = base or {}
+    local info = parseInfoBlock(html:match('<div id="info"[^>]*>(.-)</div>') or "")
+
+    local authors = {}
+    if info["作者"] then authors[#authors + 1] = info["作者"] end
+    -- 译者挂在作者后面，保持一个作者串
+    if info["译者"] then authors[#authors + 1] = _("译者") .. "：" .. info["译者"] end
+
+    -- 分类标签：详情页 a.tag 链接最准；没有就退回页面脚本里的 criteria
+    local tags = {}
+    for tag in html:gmatch('<a class="tag"[^>]*>([^<]+)</a>') do
+        tag = Text.trim(Text.xmlDecode(tag))
+        if tag ~= "" then tags[#tags + 1] = tag end
+    end
+    if #tags == 0 then
+        local criteria = html:match("criteria = '([^']+)'")
+        if criteria then
+            for item in criteria:gmatch("7:([^|]+)") do
+                if item:match("^/subject/") then break end
+                item = Text.trim(Text.xmlDecode(item))
+                if item ~= "" then tags[#tags + 1] = item end
+            end
+        end
+    end
+
+    -- 完整简介：偏好展开后的 #link-report div.intro
+    local intro = base.intro
+    local intros = {}
+    for part in html:gmatch('<div class="intro">(.-)</div>') do
+        local text = Text.trim(Text.stripHtml(part))
+        if text ~= "" then intros[#intros + 1] = text end
+    end
+    if #intros > 0 then intro = table.concat(intros, "\n") end
+
+    local rating = html:match('<strong class="ll rating_num"[^>]*>([^<]+)</strong>')
+        or html:match('<span class="rating_nums">([^<]+)</span>')
+    if rating then rating = Text.trim(Text.xmlDecode(rating)) end
+
+    -- 副标题并入书名（豆瓣把「正题：副题」拆开）
+    local title = base.title
+    local subtitle = html:match('<span property="v:subtitle">([^<]+)</span>')
+        or info["副标题"]
+    if subtitle then
+        subtitle = Text.trim(Text.xmlDecode(subtitle))
+        if subtitle ~= "" and title and not title:find(subtitle, 1, true) then
+            title = title .. _("：") .. subtitle
+        end
+    end
+
+    return {
+        title = title,
+        author = authors[1] or base.author,
+        authors = authors,
+        publisher = info["出版社"] or base.publisher,
+        year = info["出版年"] or info["出版日期"] or base.year,
+        series = info["丛书"],
+        series_index = info["丛书序号"],
+        category = #tags > 0 and tags or nil,
+        isbn = (info["ISBN"] or info["统一书号"] or ""):gsub("%s+", ""),
+        language = info["原作语言"] or info["语言"],
+        intro = intro or "",
+        rating = rating or base.rating,
+        cover_url = base.cover_url or "",
+        cover_headers = COVER_HEADERS,
+        url = base.url or ("https://book.douban.com/subject/" .. subject_id .. "/"),
+        douban_id = subject_id,
+        similarity = base.similarity,
+        source = "douban",
+    }
+end
+
+--- 拉详情页，把搜索结果行补成完整元数据；失败就原样返回 base。
+---@param row table 搜索结果行
+---@param cb fun(row: table)
+---@return table|nil 结果只在回调里给
+local function enrichAsync(row, cb)
+    local id = row.douban_id
+    if not id then
+        cb(row)
+        return nil
+    end
+    return Request.request({
+        url = "https://book.douban.com/subject/" .. id .. "/",
+        method = "GET",
+        headers = {
+            ["User-Agent"] = Request.randomUA(),
+            ["X-Forwarded-For"] = Request.randomIP(),
+            ["Referer"] = "https://book.douban.com/",
+            ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            ["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8",
+        },
+        timeout = require("http.timeout").net(1),
+    }, function(res, err)
+        local html = res and res.body or ""
+        if err or html == "" then
+            logger.warn("douban detail error:", id, err, #html)
+            cb(row)
+            return
+        end
+        local ok, detail = pcall(parseDetail, html, id, row)
+        cb(ok and detail or row)
+    end)
+end
+
 --- 从 HTML 提取搜索结果列表
 ---@param html string
 ---@param query string
@@ -207,6 +337,32 @@ local function parseSearchResults(html, query)
 
     for i = #results, 11, -1 do results[i] = nil end
     return results
+end
+
+--- 给前 N 条结果补详情页。搜索结果页只有书名/作者/出版社/年份/简介片段/评分，
+--- 系列、分类关键词、ISBN、语言、完整简介都只挂在详情页上。逐条串行，别一次并发把豆瓣打爆。
+---@param rows table[]
+---@param limit integer
+---@param cb fun(rows: table[])
+local function enrichAll(rows, limit, cb)
+    local n = math.min(#rows, limit)
+    if n == 0 then
+        cb(rows)
+        return
+    end
+    local i = 0
+    local function next_row()
+        i = i + 1
+        if i > n then
+            cb(rows)
+            return
+        end
+        enrichAsync(rows[i], function(row)
+            rows[i] = row
+            require("ui/uimanager"):nextTick(next_row)
+        end)
+    end
+    next_row()
 end
 
 --- 搜索豆瓣图书
@@ -276,7 +432,9 @@ function Douban.searchAsync(query, cb)
         else
             logger.warn("douban empty after parse; head=", html:sub(1, 200):gsub("%s+", " "))
         end
-        cb(results)
+        -- 前几条补详情页：系列 / 分类关键词 / ISBN / 语言 / 完整简介只有详情页有。
+        -- 补不上的（网络失败、风控页）原样返回搜索结果行，不影响用户选。
+        enrichAll(results, DETAIL_LIMIT, cb)
     end)
 end
 

@@ -7,11 +7,15 @@ local Device = require("device")
 local _ = require("gettext")
 
 --- 关掉还开着的月读桌面。桌面留在窗口栈上时，KOReader 的 Exit 关了文件管理器也不会退出。
+--- 关之前先还原 FM 的目录：它平时停在 ko-empty，关桌面后就轮到它露给用户。
 local function closeDesktop()
     local FileManager = require("apps/filemanager/filemanager")
     local plugin = FileManager.instance and FileManager.instance.book
     local desktop = plugin and plugin.desktop
-    if desktop and not desktop.closed then desktop:onClose() end
+    if desktop and not desktop.closed then
+        require("desktop").releaseFileManager()
+        desktop:onClose()
+    end
 end
 
 --- 退出月读，留在 KOReader。阅读中先重建文件管理器再关书，否则空窗口栈会把 KOReader 也退出。
@@ -27,12 +31,14 @@ local function exitMoon(ctx)
         end
         local desktop = plugin and plugin.desktop
         if desktop and not desktop.closed then
+            require("desktop").releaseFileManager()
             desktop:onClose()
             return
         end
         local reader = (ui and ui.document and ui) or (plugin and plugin.ui)
         if not (reader and reader.document and reader.onClose) then return end
         require("desktop").ensureFileManager()
+        require("desktop").releaseFileManager()
         reader:onClose()
     end)
 end

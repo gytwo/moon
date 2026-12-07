@@ -222,7 +222,15 @@ local function applySnapshot(ui, identity)
     -- dropped = 源主动判定为「远端已删」的条数；deduped = 同键重复被抑制（不画）的条数。
     -- 两者都是「合并后条数变少」的正当原因（老源不返回第二 / 第三值 ⇒ nil）。
     local dropped, deduped
-    if source and type(source.mergeAnnotations) == "function" then
+    -- 纯本地目录没有远端（本地源自己也是按 isWebdav 判的，syncNotesAsync 对这类书整域 skipped）：
+    -- 它的 .sdr 由 KOReader 自己读写，notes 表只是镜像。拿镜像回来 merge 会按 contentKey
+    -- （page+pos0+pos1+text+note 严格相等）判分歧，外部插件改过 note、或坐标写法差一个字符，
+    -- 同一条就被算成两条，写回 sidecar 即成双份。这类书不合并：以 sidecar 为准，原样落回。
+    local client = source and source._client
+    if client and type(client.isWebdav) == "function" and not client:isWebdav() then
+        annotations = current
+        dropped, deduped = 0, 0
+    elseif source and type(source.mergeAnnotations) == "function" then
         annotations, dropped, deduped = source:mergeAnnotations(
             annotations, current, ui.paging ~= nil, authoritative
         )

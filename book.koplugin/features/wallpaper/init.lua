@@ -66,7 +66,12 @@ local function save()
     -- 开着书改阅读背景（阅读里的设置页）立即生效，不用等下次开书
     local ReaderUI = package.loaded["apps/reader/readerui"]
     local ui = ReaderUI and ReaderUI.instance
-    if ui and ui.book and ui.document and not ui.tearing_down then M.onReaderReady(ui.book) end
+    if ui and ui.book and ui.document and not ui.tearing_down then
+        M.onReaderReady(ui.book)
+    elseif M.prewarmReader then
+        -- 没开书：先把阅读壁纸 PNG 生成好，下次开书首帧就能直接用
+        M.prewarmReader()
+    end
 end
 
 -- ── 全局：图 / 铺法 / 透明度 ──────────────
@@ -624,7 +629,18 @@ function M.wrap(scope, w, h, child)
     }
 end
 
-local reader_key
+--- 把 key 压成能进文件名的短串（djb2）。同一串一定对应同一组
+--- 「图 + 尺寸 + 铺法 + 透明度 + 昼夜」，于是「文件存在」就能当「这个 key 已生成过」用。
+---@param s string
+---@return string
+local function cacheKey(s)
+    local h = 5381
+    for i = 1, #s do
+        h = (h * 33 + string.byte(s, i)) % 2147483648
+    end
+    return string.format("%x", h)
+end
+
 --- 阅读壁纸启用期间替换掉的 Screen.waveform_partial；nil = 未替换。
 local saved_partial
 
@@ -706,8 +722,59 @@ function M.ignoreReaderBackgroundStats(document)
     end
 end
 
+--- 阅读壁纸的 PNG 缓存路径（文件名带参数指纹）。
+---@return string|nil file 不可用（没图）时为 nil
+---@return string|nil key
+---@return number|nil w
+---@return number|nil h
+---@return number|nil opacity
+---@return boolean|nil contain
+---@return boolean|nil dim
+local function readerTarget()
+    local w, h = Screen:getWidth(), Screen:getHeight()
+    local path = M.path("reader")
+    if not path then return nil end
+    local contain, opacity = M.contain("reader"), M.opacity("reader")
+    local dim = Night.on()
+    local key = table.concat({
+        path, w, h, contain and "contain" or "cover", opacity, dim and "night3" or "day",
+    }, "|")
+    Paths.ensureCacheRoot()
+    local file = Paths.cacheDir() .. "/wallpaper_reader_" .. cacheKey(key) .. ".png"
+    return file, key, w, h, opacity, contain, dim
+end
+
+--- 生成阅读壁纸 PNG（不挂到文档上）。已存在则直接返回。
+---@return string|nil file
+local function buildReaderPng()
+    local file, key, w, h, opacity, contain, dim = readerTarget()
+    if not file then return nil end
+    if lfs.attributes(file, "mode") then return file end
+    local screen_bb = Screen.bb
+    local bpp = screen_bb and screen_bb.getType and screen_bb:getType() or nil
+    local img = decodeSurface(M.path("reader"), w, h, bpp, contain, opacity, dim, true)
+    if not img then return nil end
+    img:writePNG(file)
+    img:free()
+    return file
+end
+
+--- 没开书时改设置：先把阅读壁纸的 PNG 生成好，下次开书首帧就能直接用，
+--- 不必等到首帧画完才在下一拍铺（那一段看起来就是「背景晚了一帧」）。
+--- 解码整屏要几百毫秒，放 nextTick 里做，不卡设置页。
+function M.prewarmReader()
+    if not M.enabled("reader") then return end
+    if not M.path("reader") then return end
+    local queued_rev = revision
+    require("ui/uimanager"):nextTick(require("ui.guard").wrap("wallpaper.prewarm", function()
+        if queued_rev ~= revision then return end
+        local file = buildReaderPng()
+        if file then logger.info("book wallpaper reader prewarmed", file) end
+    end))
+end
+
 --- 阅读页壁纸：首帧后再解码写 PNG，交给 crengine 平铺（不挡开书）。
---- 同一张图 / 尺寸 / 铺法 / 透明度 / 昼夜与图片反色设置相同时复用。
+--- 同一张图 / 尺寸 / 铺法 / 透明度只写一次（文件名带指纹，文件在就直接挂）。
 --- 这本书已经挂上同一张就不再 setBackgroundImage：那会清掉 crengine 的缩放缓存，下一页重画整屏。
 ---@param plugin BookPlugin
 function M.onReaderReady(plugin)
@@ -723,23 +790,16 @@ function M.onReaderReady(plugin)
         end
         return
     end
-    local w, h = Screen:getWidth(), Screen:getHeight()
-    local path = M.path("reader")
-    if not path then
+    local file, key = readerTarget()
+    if not file then
         logger.warn("book wallpaper reader: no usable image", M.override("reader", "image"), M.image())
         M.restoreReaderPartial()
         return
     end
-    local contain, opacity = M.contain("reader"), M.opacity("reader")
-    local dim = Screen.night_mode == true
-    local invert = dim and document._nightmode_images == false
-    local key = table.concat({
-        path, w, h, contain and "contain" or "cover", opacity,
-        dim and "night" or "day", tostring(invert),
-    }, "|")
-    Paths.ensureCacheRoot()
-    local file = Paths.cacheDir() .. "/wallpaper_reader.png"
-    if reader_key == key and lfs.attributes(file, "mode") then
+    -- 文件名带上 key 的指纹：文件在 = 这个「图 + 尺寸 + 铺法 + 透明度 + 昼夜」已经生成过。
+    -- 只认文件不认内存状态，重启后第一次开书也能同步挂上，首帧就有背景
+    -- （之前比 reader_key，进程一重启就丢了，于是第一次开书总要等下一帧才铺）。
+    if lfs.attributes(file, "mode") then
         if document._moon_wallpaper_key ~= key then
             document:setBackgroundImage(file)
             document._moon_wallpaper_key = key
@@ -748,23 +808,17 @@ function M.onReaderReady(plugin)
         end
         return
     end
+    local w, h = Screen:getWidth(), Screen:getHeight()
+    local dim = Night.on()
     local queued_rev = revision
     require("ui/uimanager"):nextTick(require("ui.guard").wrap("wallpaper.reader", function()
         if queued_rev ~= revision then return end
         if ui.document ~= document then return end
-        if (Screen.night_mode == true) ~= dim then return end
-        local screen_bb = Screen.bb
-        local bpp = screen_bb and screen_bb.getType and screen_bb:getType() or nil
-        local img = decodeSurface(path, w, h, bpp, contain, opacity, dim, true)
-        if not img then return end
-        -- 不保留图片原色时，引擎不会替背景抵消整屏反色，写盘前先补偿一次。
-        if invert then img:invertRect(0, 0, w, h) end
-        img:writePNG(file)
-        img:free()
-        reader_key = key
+        if (Night.on()) ~= dim then return end
+        if not buildReaderPng() then return end
         document._moon_wallpaper_key = key
         document:setBackgroundImage(file)
-        logger.info("book wallpaper reader applied", path, w, h)
+        logger.info("book wallpaper reader applied", file, w, h)
         M.ignoreReaderBackgroundStats(document)
         M.demoteReaderReagl()
         require("ui/uimanager"):setDirty(ui.dialog, "partial")

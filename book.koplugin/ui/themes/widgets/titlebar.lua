@@ -66,7 +66,11 @@ end
 function TitleBar.widget(opts)
     local t = Theme.current()
     local slot = Theme.px(t.control.height)
+    -- 有副标题时这一格要高一行：CenterContainer 只按 bar_h 裁，
+    -- 高度不够时副标题会被裁掉，看起来就像没设置 subtitle。
+    -- TitleBar.height() 的返回值是给外层扣内容区用的，这里不动它，只加本行的格高。
     local bar_h = TitleBar.height() - Theme.px(t.row.divider)
+        + (opts.subtitle and Theme.px(t.font.caption) or 0)
     --- 图标槽位：没有图标时留等宽空位，保持标题居中。
     ---@param icon string|nil
     ---@param callback fun()|nil
@@ -83,6 +87,10 @@ function TitleBar.widget(opts)
     local title = VerticalGroup:new{ align = "center", Text.line("title", opts.title or "", { width = mid_w }) }
     if opts.subtitle then
         title[#title + 1] = Text.line("caption", opts.subtitle, { width = mid_w, color = t.color.muted, face = opts.subtitle_face })
+    end
+    -- 标题（含副标题）整体可点：给需要「点标题做点什么」的页面用（如段评窗口切来源）。
+    if opts.title_callback then
+        title = require("ui.themes.widgets.tap").wrap(title, opts.title_callback)
     end
     local line = HorizontalGroup:new{ align = "center" }
     local function cell(w, widget) line[#line + 1] = CenterContainer:new{ dimen = Geom:new{ w = w, h = bar_h }, widget } end

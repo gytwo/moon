@@ -93,7 +93,10 @@ function ReviewLocate.locate(paras, hotspots, html)
             local hotspot = entry.hotspot
             out[#out + 1] = {
                 range = hotspot.range, text = entry.full, total = hotspot.total, pos0 = hit.pos0, pos1 = hit.pos1,
-                badge = hotspot.total > 99 and "99+" or tostring(hotspot.total),
+                -- 源显式给了 badge 就用它的：服务端超过一定条数会封顶画成 "99+"，
+                -- 而 total 只剩数字 99，这里再按 > 99 判断就会把 99+ 降级成 99。
+                badge = hotspot.badge
+                    or ((tonumber(hotspot.total) or 0) > 99 and "99+" or tostring(hotspot.total)),
             }
         end
     end
