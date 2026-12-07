@@ -33,14 +33,7 @@ local OnlineFonts = {}
 local PREVIEW_W = 560
 local PREVIEW_H = 120
 
-local CATEGORY_TABS = {
-    { id = "all", text = "全部", icon = "apps" },
-    { id = "song", text = "宋体", icon = "title" },
-    { id = "hei", text = "黑体", icon = "text_fields" },
-    { id = "kai", text = "楷体", icon = "brush" },
-    { id = "yuan", text = "圆体", icon = "circle" },
-    { id = "other", text = "其他", icon = "more_horiz" },
-}
+local CATEGORY_TABS = FontCatalog.CATEGORY_TABS
 
 ---@param bytes number|nil
 ---@return string
@@ -118,6 +111,7 @@ local function downloadFont(opts, item, on_updated)
     TaskDialog.start{
         key = "font\0" .. key_id,
         kind = "download",
+        parallel = true,
         title = name,
         restartable = true,
         run = function(report, done)
@@ -156,7 +150,8 @@ end
 ---@param on_updated fun()
 local function askDownloadedAction(opts, item, on_updated)
     local name = item.name or item.id or ""
-    local filename = FontCatalog.targetFilename(item)
+    local path = FontCatalog.userFilePath(item)
+    local filename = path and require("utils.text").basename(path)
     require("ui.themes.widgets.sheet"):new{
         title = name,
         items = {

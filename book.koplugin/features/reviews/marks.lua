@@ -22,7 +22,7 @@ local T = require("ffi/util").template
 
 local RETRY = 60
 
---- 提供段评的源（WechatSource 实现）。
+--- 提供段评的源（书源实现）。
 ---@class ParagraphReviewSource : BookSource
 ---@field id string
 ---@field configured fun(self: ParagraphReviewSource): boolean
@@ -30,12 +30,12 @@ local RETRY = 60
 ---@field loadTocAsync fun(self: ParagraphReviewSource, identity: BookIdentity, cb: fun(toc: BookChapter[]|nil, err: string|nil)): { cancel: fun() }|nil
 ---@field refreshTocAsync fun(self: ParagraphReviewSource, identity: BookIdentity, cb: fun(toc: BookChapter[]|nil, err: string|nil)): { cancel: fun() }|nil
 ---@field isTocCurrent fun(self: ParagraphReviewSource, toc: BookChapter[]|nil): boolean
----@field searchBooksAsync fun(self: ParagraphReviewSource, keyword: string, cb: fun(books: WechatSearchBook[]|nil, err: string|nil), author: string|nil): { cancel: fun() }|nil
----@field paragraphHotspotsAsync fun(self: ParagraphReviewSource, identity: BookIdentity, cb: fun(hotspots: WechatReviewHotspot[]|nil, err: string|nil)): { cancel: fun() }
----@field chapterReviewHotspotsAsync (fun(self: ParagraphReviewSource, identity: BookIdentity, cb: fun(hotspots: WechatReviewHotspot[]|nil, err: string|nil)): { cancel: fun() })|nil
----@field locateHotspots fun(self: ParagraphReviewSource, hotspots: WechatReviewHotspot[], html: string): WechatReviewSpot[]
----@field paragraphReviewPageAsync fun(self: ParagraphReviewSource, identity: BookIdentity, range: string, max_idx: integer|string, cb: fun(page: WechatReviewPage|nil, err: string|nil)): { cancel: fun() }
----@field paragraphReviewRepliesAsync (fun(self: ParagraphReviewSource, identity: BookIdentity, review_id: string, max_idx: integer|string, cb: fun(page: WechatReviewPage|nil, err: string|nil)): { cancel: fun() })|nil
+---@field searchBooksAsync fun(self: ParagraphReviewSource, keyword: string, cb: fun(books: ParagraphLendBook[]|nil, err: string|nil), author: string|nil): { cancel: fun() }|nil
+---@field paragraphHotspotsAsync fun(self: ParagraphReviewSource, identity: BookIdentity, cb: fun(hotspots: ParagraphReviewHotspot[]|nil, err: string|nil)): { cancel: fun() }
+---@field chapterReviewHotspotsAsync (fun(self: ParagraphReviewSource, identity: BookIdentity, cb: fun(hotspots: ParagraphReviewHotspot[]|nil, err: string|nil)): { cancel: fun() })|nil
+---@field locateHotspots fun(self: ParagraphReviewSource, hotspots: ParagraphReviewHotspot[], html: string): ParagraphReviewSpot[]
+---@field paragraphReviewPageAsync fun(self: ParagraphReviewSource, identity: BookIdentity, range: string, max_idx: integer|string, cb: fun(page: ParagraphReviewPage|nil, err: string|nil)): { cancel: fun() }
+---@field paragraphReviewRepliesAsync (fun(self: ParagraphReviewSource, identity: BookIdentity, review_id: string, max_idx: integer|string, cb: fun(page: ParagraphReviewPage|nil, err: string|nil)): { cancel: fun() })|nil
 
 ---@class ReviewTarget
 ---@field key string
@@ -43,7 +43,7 @@ local RETRY = 60
 ---@field place fun(data: any): ReviewPlacement[]
 
 ---@class ReviewPageMark: PageMark
----@field spot WechatReviewHotspot
+---@field spot ParagraphReviewHotspot
 
 ---@class ReviewMarks: PageMarkLayer
 ---@field borrowed_idents table<string, BookIdentity>|nil 借用热点对应的书籍身份
@@ -79,8 +79,8 @@ end
 --- 读失败当错误返回，让上层按 RETRY 再试，不把缺文件当成「零条热点」悄悄丢掉。
 ---@param source ParagraphReviewSource
 ---@param path string
----@param hotspots WechatReviewHotspot[]
----@return WechatReviewSpot[]
+---@param hotspots ParagraphReviewHotspot[]
+---@return ParagraphReviewSpot[]
 function ReviewMarks.locateChapter(source, path, hotspots)
     local html = require("utils.fs").read(path)
     if not html then error("chapter file unreadable: " .. path) end
@@ -89,9 +89,9 @@ end
 
 --- 在子进程里读章文件并定位：纯 Lua 文本匹配，Kindle 上一章要几百毫秒，放主进程会卡住翻页。
 ---@param source ParagraphReviewSource
----@param hotspots WechatReviewHotspot[]
+---@param hotspots ParagraphReviewHotspot[]
 ---@param path string
----@param cb fun(spots: WechatReviewSpot[]|nil, err: string|nil)
+---@param cb fun(spots: ParagraphReviewSpot[]|nil, err: string|nil)
 ---@return { cancel: fun() }
 local function locateAsync(source, hotspots, path, cb)
     local job = Job.run(function()
@@ -477,7 +477,7 @@ function ReviewMarks:marks()
     self:updateView()
     local conf = require("utils.settings").get("features.reviews")
     local keys = require("features.reviews.setting").KEYS
-    local style, gray, alpha, offset = MarkStyle.resolve(conf, keys)
+    local style, gray, alpha, offset, color = MarkStyle.resolve(conf, keys)
     local thick, length = MarkStyle.extras(conf, keys)
     local bubble = math.floor(conf.bubble_opacity * 255 / 100 + 0.5)
     local bubble_fill = conf.bubble_fill ~= false
@@ -488,7 +488,7 @@ function ReviewMarks:marks()
         if mark.spot.total == 0 and not mark.heading and not mark.spot.own then
             table.remove(self.current, i)
         else
-            mark.style, mark.gray, mark.offset = style, gray, offset
+            mark.style, mark.gray, mark.offset, mark.color = style, gray, offset, color
             mark.thick, mark.length = thick, length
             mark.alpha = mark.badge and bubble or alpha
             mark.bubble_fill = bubble_fill

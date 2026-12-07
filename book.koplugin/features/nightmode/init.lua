@@ -221,7 +221,9 @@ end)
 --- 取当前天气（只读缓存并订阅，不自己拉网：首页放了天气组件才会有数据）。没有数据时倍率为 1。
 function NightMode.refreshWeather()
     local Weather = require("online.weather")
-    Weather.city = Text.trim(MoonSettings.get("desktop.pages.home").home_weather_city)
+    local home = MoonSettings.get("desktop.pages.home")
+    Weather.city = Text.trim(home.home_weather_city)
+    Weather.source = home.home_weather_source
     local function apply(wx)
         local g = WEATHER_GAIN[Weather.iconKey(wx and wx.code, wx and wx.desc)] or 1
         if g == gain then return end
@@ -293,7 +295,9 @@ end
 ---@param cb fun(ok: boolean, city: string|nil)
 function NightMode.locate(cb)
     local Weather = require("online.weather")
-    Weather.city = Text.trim(MoonSettings.get("desktop.pages.home").home_weather_city)
+    local home = MoonSettings.get("desktop.pages.home")
+    Weather.city = Text.trim(home.home_weather_city)
+    Weather.source = home.home_weather_source
     local function finish(wx)
         if not (wx and wx.latitude and wx.longitude) then return cb(false) end
         local conf = MoonSettings.get("features.nightmode")
@@ -335,8 +339,9 @@ local function alignColorBlits()
                         and self:getInverse() ~= source:getInverse() then
                     source:setInverse(self:getInverse())
                 end
-                if color and self.canUseCbbTogether and self:canUseCbbTogether(source)
-                        and self:getInverse() == 1 then
+                -- Android 的 C 通道也不看 inverse，但整屏在送显时反色一次：这里再预反就成了两次。
+                if color and not os.getenv("IS_ANDROID") and self.canUseCbbTogether
+                        and self:canUseCbbTogether(source) and self:getInverse() == 1 then
                     local got = rgb and color:getColorRGB32() or color:getColor8A()
                     color = got:invert()
                 end
@@ -372,7 +377,8 @@ local function alignImageBlits()
     if ImageWidget._moon_align then return end
     ImageWidget._moon_align = ImageWidget.paintTo
     function ImageWidget:paintTo(bb, x, y)
-        if not self.hide and bb.getInverse then
+        -- Android 整屏在送显时反色一次，这里再预反图标就成了两次。
+        if not self.hide and bb.getInverse and not os.getenv("IS_ANDROID") then
             self:getSize()
             local src = self._bb
             if src and src.setInverse and bb:getInverse() ~= src:getInverse() then

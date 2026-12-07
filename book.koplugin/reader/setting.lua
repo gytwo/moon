@@ -9,9 +9,13 @@ return {
         refresh_diagnostics = false,
         auto_mark_read_at_99 = false,
         chapter_switch_notice = true,
+        -- 按章书源的全书进度算法：words 按章节字数加权（与微信读书一致），chapters 每章等权。
+        progress_basis = "words",
         margin_popup = false,
         back_to_desktop = false,
         mixed_fonts = false,
+        -- 排版预设：{ name, font_id, font_name, font_face, copt, parts } 数组，按保存顺序。
+        layout_presets = {},
         western_font_id = "",
         western_font_name = "",
         selection_handles_enabled = true,

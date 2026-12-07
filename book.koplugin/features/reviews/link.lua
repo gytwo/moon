@@ -91,7 +91,7 @@ end
 
 ---@param ui table
 ---@param source ParagraphReviewSource
----@param book WechatSearchBook
+---@param book ParagraphLendBook
 ---@param identity BookIdentity|nil
 local function choose(ui, source, book, identity)
     -- 同一来源已有条目就替换掉（重新绑定），别的来源保留，实现多源并存。

@@ -116,6 +116,11 @@ function SessionNote.save(ui, identity, changed, done)
         if done then done(true) end
         return
     end
+    -- 仿生章的坐标原章不认：不存，划线只在原章上做。
+    if require("utils.paths").isBionicChapter(file) then
+        if done then done(true) end
+        return
+    end
     local bilingual = identity.chapter_idx ~= nil and require("utils.paths").chapterOrigin(file) ~= file
     if bilingual and ui.annotation then
         SessionNote._untranslate(ui.document, ui.annotation.annotations)
@@ -257,7 +262,8 @@ local function applySnapshot(ui, identity)
     if ui.annotation then
         ui.annotation.annotations = annotations
         -- 远端划线的定位顺序与文档顺序无关，而 drawSavedHighlight 靠有序 break 提前退出。
-        ui.annotation:updateAnnotations(true)
+        -- KOReader 2026.07 对无效 xpointer 的比较器会炸 sort；先打兼容补丁。
+        require("book.note.annotation_order").refresh(ui)
     end
     return #annotations
 end

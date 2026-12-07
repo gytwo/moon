@@ -68,6 +68,8 @@ function Panel.actions()
         {
             id = "reviews_show",
             title = _("显示段评"),
+            category = _("标注"),
+            hint = _("在正文里标出他人段评，点击查看"),
             icon = "forum",
             scope = "reader",
             keep_open = true,
@@ -91,6 +93,8 @@ function Panel.actions()
         {
             id = "reviews_link",
             title = _("关联书源"),
+            category = _("标注"),
+            hint = _("给本地书选一个来源，借它的段评显示"),
             icon = "forum",
             scope = "reader",
             ---@param ctx BookQuickPanelContext|nil
@@ -107,6 +111,8 @@ function Panel.actions()
         {
             id = "reviews_refresh",
             title = _("刷新段评"),
+            category = _("标注"),
+            hint = _("重新拉取本章的他人段评"),
             icon = "sync",
             scope = "reader",
             available = function(ctx)

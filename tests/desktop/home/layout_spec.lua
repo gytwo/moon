@@ -33,7 +33,7 @@ local function stubComponent(id)
 end
 
 for _, id in ipairs({
-    "clock", "weather", "clock_weather", "weather_forecast", "stats", "tiles", "heatmap", "hitokoto", "excerpt",
+    "clock", "weather", "clock_weather", "weather_forecast", "stats", "tiles", "heatmap", "calendar", "calendar_day", "hitokoto", "excerpt",
     "history", "news",
     "recent_hero", "recent_list", "recent_cards", "random", "shelf",
 }) do
@@ -46,7 +46,7 @@ local Base = require("desktop.pages.home.registry")
 local Layout = require("desktop.pages.home.layout")
 local Widgets = require("desktop.pages.home.placements")
 
-Assert.len(Base.list(), 16)
+Assert.len(Base.list(), 18)
 local defaults = Base.enabledLayout()
 Assert.len(defaults, 2)
 Assert.eq(defaults[1], "recent_hero")
@@ -214,5 +214,25 @@ Assert.eq(pages, 1)
 Assert.eq(next(visible), nil)
 Assert.len(build_log, 0)
 Assert.len(Base.enabledLayout(), 0)
+
+-- 并排组合：同组两成员同行、宽度均分、fill 的行吃满剩余；无效组（重叠 / 不足两个）被忽略。
+Assert.len(Layout.cleanGroups({ { "clock", "stats" }, { "stats", "news" }, { "history" } }), 1)
+home_settings.home_widgets = {
+    { id = "clock", page = 1, order = 1, height = "default" },
+    { id = "stats", page = 1, order = 2, height = "fill" },
+    { id = "news", page = 1, order = 3, height = "default" },
+}
+home_settings.home_rows = { { "clock", "stats" } }
+ranges = { clock = { height = 30 }, stats = { height = 20 }, news = { height = 20 } }
+build_log = {}
+local _body, _pg, pgs = Layout.build({ width = 320, height = 300 }, components, 1, { body_height = 300 })
+Assert.eq(pgs, 1)
+local by_id = {}
+for _idx, entry in ipairs(build_log) do by_id[entry.id] = entry end
+Assert.eq(by_id.clock.width, by_id.stats.width + (by_id.clock.width - by_id.stats.width))
+Assert.is_true(by_id.clock.width < 320 and by_id.stats.width < 320)
+Assert.eq(by_id.clock.height, by_id.stats.height)
+Assert.is_true(by_id.clock.height > 100)
+home_settings.home_rows = nil
 
 return true

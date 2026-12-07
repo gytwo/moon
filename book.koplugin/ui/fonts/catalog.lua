@@ -85,6 +85,39 @@ end
 
 local function byName(a, b) return a.name < b.name end
 
+--- 字体分类栏：在线字体由服务端给 category，本地字体按名字关键字归类，两边共用这一份。
+Catalog.CATEGORY_TABS = {
+    { id = "all", text = "全部", icon = "apps" },
+    { id = "song", text = "宋体", icon = "title" },
+    { id = "hei", text = "黑体", icon = "text_fields" },
+    { id = "kai", text = "楷体", icon = "brush" },
+    { id = "yuan", text = "圆体", icon = "circle" },
+    { id = "vertical", text = "伪直排", icon = "text_rotate_vertical" },
+    { id = "other", text = "其他", icon = "more_horiz" },
+}
+
+-- 顺序即优先级（与服务端 FontCategoryCatalog 一致，伪直排最先认）：圆黑体算圆体，仿宋 / 楷宋算其他之前先看楷。
+local CATEGORY_KEYWORDS = {
+    { "vertical", { "伪直排", "偽直排", "genryumin", "源流明", "minglan", "明蘭", "kaigen", "懷源" } },
+    { "yuan", { "圆", "yuan", "round", "rounded" } },
+    { "kai", { "楷", "kai" } },
+    { "hei", { "黑", "hei", "gothic", "sans", "arial", "helvetica" } },
+    { "song", { "宋", "明", "song", "ming", "mincho", "serif", "times", "georgia" } },
+}
+
+---@param name string 显示名
+---@param file string 文件名
+---@return string
+function Catalog.classify(name, file)
+    local text = (name .. " " .. file):lower()
+    for _idx, rule in ipairs(CATEGORY_KEYWORDS) do
+        for _k, word in ipairs(rule[2]) do
+            if text:find(word, 1, true) then return rule[1] end
+        end
+    end
+    return "other"
+end
+
 ---@param value any
 ---@return string|nil
 local function absUrl(value)
@@ -101,14 +134,25 @@ local function isOnlineKind(kind)
 end
 
 --- 计算在线字体下载到本地用户字体目录（$DATA/fonts）的安全文件名。
----@param item { id?: string, filename?: string }
+---@param item { id?: string, name?: string, filename?: string }
 ---@return string|nil
 function Catalog.targetFilename(item)
     if type(item) ~= "table" then return nil end
     local raw = type(item.filename) == "string" and Text.trim(item.filename) or ""
-    if raw ~= "" and not raw:find("[/\\]") and not raw:find("%.%.") and not raw:find("[%c%z]")
-        and raw:sub(1, 1) ~= "." and LOCAL_EXT[raw:lower():match("%.([^.]+)$")] then
-        return raw
+    local name = type(item.name) == "string" and Text.trim(item.name) or ""
+    if name ~= "" then
+        local ext = raw:lower():match("%.([^.]+)$")
+            or (item.id or ""):lower():match("%.([^.]+)$")
+        if not LOCAL_EXT[ext] then ext = "ttf" end
+        if LOCAL_EXT[name:lower():match("%.([^.]+)$")] then name = name:gsub("%.[^%.]+$", "") end
+        name = name .. "." .. ext
+    end
+    for _idx, candidate in ipairs({ name, raw }) do
+        if candidate ~= "" and not candidate:find("[/\\]") and not candidate:find("%.%.")
+            and not candidate:find("[%c%z]") and candidate:sub(1, 1) ~= "."
+            and LOCAL_EXT[candidate:lower():match("%.([^.]+)$")] then
+            return candidate
+        end
     end
     local id = type(item.id) == "string" and Text.stripWhitespace(item.id):gsub("[^%w%._%-]", "_") or ""
     if id == "" then return nil end
@@ -116,13 +160,20 @@ function Catalog.targetFilename(item)
     return id .. ".ttf"
 end
 
---- 在线字体对应的本地用户字体完整路径。
----@param item { id?: string, filename?: string }
+--- 在线字体对应的本地用户字体完整路径；已下载的旧文件名仍可选择和删除，不改已有设置。
+---@param item { id?: string, name?: string, filename?: string }
 ---@return string|nil
 function Catalog.userFilePath(item)
     local name = Catalog.targetFilename(item)
     if not name then return nil end
-    return Fonts.userFontPath(name)
+    local path = Fonts.userFontPath(name)
+    if path and Fonts.isFile(path) then return path end
+    local legacy = Catalog.targetFilename({ id = item.id, filename = item.filename })
+    if legacy and legacy ~= name then
+        local old_path = Fonts.userFontPath(legacy)
+        if old_path and Fonts.isFile(old_path) then return old_path end
+    end
+    return path
 end
 
 --- 在线字体是否已经下载到本地用户字体目录。
@@ -168,7 +219,10 @@ local function scanInstalledFonts()
         local name = (kind ~= "system" and stem:find("[\128-\255]") and stem)
             or FontList:getLocalizedFontName(path, 0) or (zh and info and chineseName(info.names))
             or (info and info.name and info.name:gsub("%-%x%x%x%x$", "")) or stem
-        table.insert(groups[kind], { id = file, name = name, kind = kind, woff = is_woff or nil })
+        table.insert(groups[kind], {
+            id = file, name = name, kind = kind, woff = is_woff or nil,
+            category = Catalog.classify(name, file),
+        })
     end
     local root = Fonts.settingsFontsDir()
     local fontlist = FontList:getFontList()

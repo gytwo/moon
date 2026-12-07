@@ -3,6 +3,7 @@
 --[[-- 设置根页：搜索 + 分组目录；点分组进叠层列条目。智能直接挂在根上，右侧带条目数。 --]]
 
 local Assert = require("support.assert")
+package.preload["device"] = package.preload["device"] or function() return { screen = { isColorEnabled = function() return false end } } end
 
 local built_rows = {}
 local opened
@@ -41,6 +42,10 @@ end
 package.preload["ui.themes.widgets.row"] = function()
     return {
         widget = function(opts)
+            built_rows[#built_rows + 1] = opts
+            return opts
+        end,
+        choice = function(opts)
             built_rows[#built_rows + 1] = opts
             return opts
         end,
@@ -376,7 +381,7 @@ for _, section in ipairs(desk.sections()) do
 end
 Assert.eq(desk_by_section["顶栏与底栏"]:sub(1, #"底部导航名称"), "底部导航名称")
 Assert.is_true(desk_by_section["顶栏与底栏"]:find("桌面顶栏", 1, true) ~= nil)
-Assert.eq(desk_by_section["页面"], "图书馆,订阅,书城,统计")
+Assert.eq(desk_by_section["页面"], "首页,图书馆,订阅,书城,统计")
 Assert.is_true(desk_by_section["快捷面板"]:find("桌面快捷面板", 1, true) ~= nil)
 
 -- 订阅是三级页：点开才见开关
