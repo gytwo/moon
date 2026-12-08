@@ -389,39 +389,49 @@ local function syncReading(plugin, span)
     ---@param ui table ReaderUI
     ---@param id BookIdentity
     ---@param link table|nil 已解析好的关联项；不给就按 owner.id 现查
-    local function reportLocalNotes(owner, ui, id, link)
-        -- 章节 HTML 必须现在同步取：这一步排在进度上报之后，异步回来时
-        -- ui.document 可能已经拆了。
-        -- 快照按 owner.id 分开：一本书可能同时关联多个来源，各自推送自己的那份，
-        -- 共用一个 snapshot 会让第二个来源拿着第一个的 link 去推。
+    --- 建（或取）某个来源的标注快照。必须在 ui 还活着的时候调。
+    --- 快照按 owner.id 分开：一本书可能同时关联多个来源，各自推自己那份，
+    --- 共用一个 snapshot 会让第二个来源拿着第一个的 link 去推。
+    ---@param owner table 关联来源
+    ---@param ui table ReaderUI
+    ---@param id BookIdentity
+    ---@param link table|nil 已解析好的关联项；不给就按 owner.id 现查
+    ---@return table snap
+    local function notesSnapshot(owner, ui, id, link)
         local snap = local_notes_snapshots and local_notes_snapshots[owner.id]
-        if not snap then
-            local htmls, doc = {}, ui and ui.document
-            local items = require("book.note.normalize").decode(
-                (require("book.note_db").get(id.source_id, id.stable_id, 0) or {}).payload
-            ) or {}
-            for _idx, item in ipairs(items) do
-                local pos0 = item.pos0
-                if type(pos0) == "string" then
-                    local frag = pos0:match("DocFragment%[(%d+)%]")
-                    if frag and not htmls[frag] and type(doc) == "table"
-                            and type(doc.getHTMLFromXPointer) == "function" then
-                        local ok, html = pcall(doc.getHTMLFromXPointer, doc,
-                            "/body/DocFragment[" .. frag .. "]", 0x0020)
-                        htmls[frag] = (ok and type(html) == "string" and html ~= "") and html or false
-                    end
+        if snap then return snap end
+        local htmls, doc = {}, ui and ui.document
+        local items = require("book.note.normalize").decode(
+            (require("book.note_db").get(id.source_id, id.stable_id, 0) or {}).payload
+        ) or {}
+        for _idx, item in ipairs(items) do
+            local pos0 = item.pos0
+            if type(pos0) == "string" then
+                local frag = pos0:match("DocFragment%[(%d+)%]")
+                if frag and not htmls[frag] and type(doc) == "table"
+                        and type(doc.getHTMLFromXPointer) == "function" then
+                    local ok, html = pcall(doc.getHTMLFromXPointer, doc,
+                        "/body/DocFragment[" .. frag .. "]", 0x0020)
+                    htmls[frag] = (ok and type(html) == "string" and html ~= "") and html or false
                 end
             end
-            if not link then
-                local Linked = require("features.reviews.linked")
-                for _idx, item in ipairs(Linked.list(ui)) do
-                    if item.source_id == owner.id and item.book_id then link = item break end
-                end
-            end
-            local_notes_snapshots = local_notes_snapshots or {}
-            snap = { htmls = htmls, link = link }
-            local_notes_snapshots[owner.id] = snap
         end
+        if not link then
+            local Linked = require("features.reviews.linked")
+            for _idx, item in ipairs(Linked.list(ui)) do
+                if item.source_id == owner.id and item.book_id then link = item break end
+            end
+        end
+        local_notes_snapshots = local_notes_snapshots or {}
+        snap = { htmls = htmls, link = link }
+        local_notes_snapshots[owner.id] = snap
+        return snap
+    end
+
+    ---@param warm_only boolean|nil 只建快照、不发请求（进度上报前先把原文取好）
+    local function reportLocalNotes(owner, ui, id, link, warm_only)
+        local snap = notesSnapshot(owner, ui, id, link)
+        if warm_only then return end
         if not snap.link then
             require("utils.log").warn("book.reviews local notes no link", owner.id)
             return
@@ -610,6 +620,14 @@ local function syncReading(plugin, span)
         -- 只挑一个报，另一个就永远停在旧位置。
         local targets = reportTargets()
         if #targets > 0 then
+            -- 标注要用的章节 HTML 必须在**现在**取好：后面的进度上报是个异步往返
+            -- （要下章节原文，几秒起步），回来时 ui.document 早拆了，那时再取快照
+            -- 只会拿到空内容 —— 表现就是「进度和标注同时开时，标注一条都推不上去」。
+            for _i, target in ipairs(targets) do
+                if target.link.report_notes == true then
+                    reportLocalNotes(target.owner, plugin.ui, identity, target.link, true)
+                end
+            end
             -- 每个来源独立的完成计数；全部走完再回主流程。
             local pending = #targets
             local function step(index)
