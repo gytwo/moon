@@ -1243,14 +1243,16 @@ end
 ---@return boolean
 function StatsDB.rehome(ids, source_id, stable_id, only_pending)
     if #ids == 0 then return false end
+    -- only_pending 是 WHERE 的附加条件，不能拼在 SET 后面（那是语法错误，
+    -- UPDATE 整条失败 → restore() 一声不响地没生效，行永远留在第一次挪去的地方）。
     local suffix = only_pending and " AND sync_status=0" or ""
     return DB.transaction(function()
         for start = 1, #ids, 500 do
             local batch = { unpack(ids, start, math.min(start + 499, #ids)) }
             local args = { source_id, stable_id }
             for _idx, id in ipairs(batch) do args[#args + 1] = id end
-            if not DB.exec("UPDATE reading_stats SET source_id=?, stable_id=?" .. suffix
-                .. " WHERE id IN (" .. string.rep("?", #batch, ",") .. ");", unpack(args)) then
+            if not DB.exec("UPDATE reading_stats SET source_id=?, stable_id=? WHERE id IN ("
+                .. string.rep("?", #batch, ",") .. ")" .. suffix .. ";", unpack(args)) then
                 return false
             end
         end
