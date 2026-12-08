@@ -1,7 +1,7 @@
 --[[--
 关联书段评：非微信读书的本地书（排版引擎能打开的格式：EPUB、AZW3、TXT、FB2、HTML…）关联一本微信读书书目后，借用它的段评。
 
-关联存在 KOReader 书籍 sidecar（``doc_settings`` 的 ``book_reviews_wechat``），跟着文件走，不进库。
+关联存在 KOReader 书籍 sidecar（``doc_settings`` 的 ``book_reviews_link``），跟着文件走，不进库。
 
 两个版本的分章常常对不上（本地「第三章」可能是微信「二」的开头），所以不认章号，按内容找：
 当前页在全书的位置 ↔ 微信各章按字数累计的区间，取附近的章（两侧留 ``MARGIN``），
@@ -24,7 +24,9 @@ local _ = require("gettext")
 
 local Linked = {}
 
-local KEY = "book_reviews_wechat"
+local KEY = "book_reviews_link"
+--- 旧键名（这个功能最早只支持微信读书）。老书的关联存在这里，读到就迁到 KEY 上。
+local LEGACY_KEY = "book_reviews_wechat"
 --- 一页最多去对的微信章数（每章要发 1 + 热点数/40 个请求）。
 local MAX_CHAPTERS = 6
 --- 比例对齐的余量（全书比例）。
@@ -86,6 +88,18 @@ Linked.valid = valid
 function Linked.list(ui)
     if not (ui and ui.doc_settings) then return {} end
     local stored = ui.doc_settings:readSetting(KEY)
+    -- 旧键名迁移：读到老的就搬过来并删掉，之后只认新键。
+    if stored == nil then
+        stored = ui.doc_settings:readSetting(LEGACY_KEY)
+        if stored ~= nil and (valid(stored)
+                or (type(stored) == "table" and #stored > 0)) then
+            ui.doc_settings:saveSetting(KEY, valid(stored) and { stored } or stored)
+            ui.doc_settings:delSetting(LEGACY_KEY)
+            -- 立刻落盘：迁移只做一次，中途崩掉的话老数据会留在旧键上（功能仍正常，
+            -- 下次再迁），但新键已经生效，不会重复写。
+            if ui.doc_settings.flush then ui.doc_settings:flush() end
+        end
+    end
     if stored == nil then return {} end
     if valid(stored) then return { stored } end
     if type(stored) == "table" and #stored > 0 then
@@ -203,16 +217,28 @@ local function leadingNumber(s)
     return total + (digit or 0), s:sub(pos)
 end
 
+--- 去掉开头的「章 / 回 / 节」。
+--- 不能用 "^[章回节]" 这种字符类：Lua 的 [...] 是按**字节**匹配多字节字符的，
+--- 一个「章」会被拆成三个候选字节，命中只删掉首字节，剩下两个残字节（章变 乱码）。
+local CHAPTER_UNITS = { "章", "回", "节" }
+local function stripUnit(s)
+    for _i, unit in ipairs(CHAPTER_UNITS) do
+        if s:sub(1, #unit) == unit then return s:sub(#unit + 1) end
+    end
+    return s
+end
+
 --- 归一化章名：去空白标点；开头的「第 N 章 / 回 / 节」与裸中文序号统一成阿拉伯数字
 --- （本地「第一章」与微信「一」都成 1）。部、卷、篇保留，免得与章撞号。
 ---@param title string|nil
 ---@return string
 local function norm(title)
-    local s = squash(tostring(title or "")):gsub("^第", "")
+    local s = squash(tostring(title or ""))
+    if s:sub(1, #("第")) == "第" then s = s:sub(#("第") + 1) end
     local num, rest = s:match("^(%d+)(.*)$")
     if not num then num, rest = leadingNumber(s) end
     if not num then return s end
-    rest = rest:gsub("^[章回节]", "")
+    rest = stripUnit(rest)
     return tostring(tonumber(num)) .. rest
 end
 Linked.norm = norm
@@ -599,11 +625,13 @@ end
 ---@param remote_toc BookChapter[]
 ---@param local_title string
 ---@return BookChapter|nil
-local function chapterOf(link, remote_toc, local_title)
-    local title_key = norm(local_title)
-    if title_key == "" then return nil end
+---@param ui table|nil ReaderUI；给了才把新确定的映射写回 sidecar
+local function chapterOf(link, remote_toc, local_title, ui)
+    if tostring(local_title or "") == "" then return nil end
     local map = link.chapter_map
-    local mapped = map and map[title_key]
+    -- 键存**原始**章名（sidecar 里看得懂，norm 以后改了也不会让旧映射全失效）。
+    -- 早期版本存的是 norm 之后的结果，退回按归一化再查一次，老记录照样能命中。
+    local mapped = map and (map[local_title] or map[norm(local_title)])
     if mapped then
         for _idx, chapter in ipairs(remote_toc) do
             if tostring(chapter.uid or "") == mapped then return chapter end
@@ -612,8 +640,19 @@ local function chapterOf(link, remote_toc, local_title)
     local best = Linked.bySimilarity(remote_toc, local_title)
     if best then
         link.chapter_map = link.chapter_map or {}
-        link.chapter_map[title_key] = tostring(best.uid or "")
-        require("utils.settings").save("features.reviews", require("utils.settings").get("features.reviews"))
+        link.chapter_map[local_title] = tostring(best.uid or "")
+        -- 写回 sidecar：Linked.list 每次都重新 readSetting，只改内存里这个对象的话
+        -- 下次读回来还是旧的，映射等于没存 —— 表现就是每次开书都从头再配一遍。
+        if ui then
+            local links = {}
+            for _idx, item in ipairs(Linked.list(ui)) do
+                if item.source_id == link.source_id and item.book_id == link.book_id then
+                    item = link
+                end
+                links[#links + 1] = item
+            end
+            Linked.set(ui, links)
+        end
     end
     return best
 end
@@ -707,7 +746,7 @@ function Linked.entries(ui, source, link, toc, cache, redraw)
     -- 先看 chapter_map 有没有当前页这一章：自动或手动确定的映射最准，命中就不再多拉别的章。
     local picked
     for i = #titles, 1, -1 do
-        local chapter = chapterOf(link, toc, titles[i])
+        local chapter = chapterOf(link, toc, titles[i], ui)
         if chapter then picked = chapter break end
     end
     local chapters = picked and { picked } or Linked.candidates(toc, titles, at)
@@ -716,7 +755,11 @@ function Linked.entries(ui, source, link, toc, cache, redraw)
         -- 弹云端目录让用户手动选，选完重画。每章只弹一次，别翻页时反复弹。
         local any_mapped = false
         for i = #titles, 1, -1 do
-            if link.chapter_map and link.chapter_map[norm(titles[i])] then any_mapped = true break end
+            if link.chapter_map
+                    and (link.chapter_map[titles[i]] or link.chapter_map[norm(titles[i])]) then
+                any_mapped = true
+                break
+            end
         end
         if not any_mapped and not cache.picker_shown then
             cache.picker_shown = true
@@ -780,16 +823,28 @@ function Linked.pickChapter(ui, link, remote_toc, on_done)
             callback = function()
                 if local_title ~= "" then
                     link.chapter_map = link.chapter_map or {}
-                    link.chapter_map[norm(local_title)] = tostring(chapter.uid or "")
-                    require("utils.settings").save("features.reviews", require("utils.settings").get("features.reviews"))
+                    link.chapter_map[local_title] = tostring(chapter.uid or "")
+                    -- 写回 sidecar，否则 Linked.list 下次读回来没有这条映射，
+                    -- 同一章每次开书都要再问一遍。
+                    local links = {}
+                    for _idx, item in ipairs(Linked.list(ui)) do
+                        if item.source_id == link.source_id and item.book_id == link.book_id then
+                            item = link
+                        end
+                        links[#links + 1] = item
+                    end
+                    Linked.set(ui, links)
                 end
                 if on_done then on_done() end
             end,
         }
     end
     if #items == 0 then return end
+    -- 这个是自动弹的（翻到对不上的章就弹），标题带上「关联书源」四个字，
+    -- 用户一眼能认出它和关联书源有关，而不是凭空冒出来的框。
     List:new{
-        title = local_title ~= "" and T(_("选择「%1」对应的章节"), local_title) or _("选择对应的章节"),
+        title = local_title ~= "" and T(_("关联书源：请选择「%1」对应的章节"), local_title)
+            or _("关联书源：请选择对应的章节"),
         items = items,
         item_per_page = 15,
     }:show()
@@ -1024,7 +1079,7 @@ function Linked.reportTargetAsync(source_id, stable_id, source, link, cb, opts)
     local titles = { title }
 
     local function deliver(toc)
-        local picked = chapterOf(link, toc, titles[1])
+        local picked = chapterOf(link, toc, titles[1], nil)
         if not picked then return false end
         cb{
             idx = picked.idx,
