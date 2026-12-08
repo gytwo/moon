@@ -129,23 +129,52 @@ local function search(ui, source, identity)
         require("ui.themes.widgets.list"):new{ title = title, items = items }:show()
     end
 
+    --- 拉书架 / 搜书城都可能要好几秒（大灰狼光拉一次书架就 3~7 秒），
+    --- 等待期间必须有提示，否则点完像是没反应。
+    --- 用主题的进度弹窗：带「取消」，取消时把请求也掐掉。
+    ---@param text string 弹窗里的说明文字
+    ---@param start fun(finish: fun(follow: function)): table|nil 发起请求，返回值需带 cancel 时能取消
+    local function busy(text, start)
+        local ProgressDialog = require("ui.themes.widgets.progress_dialog")
+        local cancelled, job = false, nil
+        local dlg = ProgressDialog:new{
+            title = _("关联书目"), text = text, dismissable = true,
+            on_cancel = function()
+                cancelled = true
+                if job and job.cancel then job.cancel() end
+            end,
+        }
+        dlg:show()
+        job = start(function(follow)
+            dlg:close()
+            -- 取消之后请求的回包一律丢掉：弹窗已经让人以为不用等了。
+            if cancelled then return end
+            follow()
+        end)
+    end
+
     --- 书城搜索。
     local function searchStore(title, author)
         if not require("ui/network/manager"):isConnected() then
             toast(_("未联网，无法搜索"))
             return
         end
-        Lender.search(source, title, function(books, err)
-            if not books then
-                toast(err or _("搜索失败"))
-                return
-            end
-            if #books == 0 then
-                toast(_("没有找到这本书"))
-                return
-            end
-            showBooks(books, T(_("选择%1书目"), Lender.label(source.id)))
-        end, author)
+        local label = Lender.label(source.id)
+        busy(T(_("正在搜索%1…"), label), function(finish)
+            return Lender.search(source, title, function(books, err)
+                finish(function()
+                    if not books then
+                        toast(err or _("搜索失败"))
+                        return
+                    end
+                    if #books == 0 then
+                        toast(_("没有找到这本书"))
+                        return
+                    end
+                    showBooks(books, T(_("选择%1书目"), label))
+                end)
+            end, author)
+        end)
     end
 
     --- 书架里按书名（含作者时再按作者）筛。
@@ -183,35 +212,39 @@ local function search(ui, source, identity)
             return
         end
         -- 先看书架：自己书架上有的，直接绑那一本，不用去书城翻。
-        client:shelfSyncAsync(function(wire, err)
-            if not wire then
-                searchStore(title, author)
-                return
-            end
-            local shelf = {}
-            for _idx, entry in ipairs(wire.books or {}) do
-                local info = entry.bookInfo or entry
-                local book_id = entry.bookId or info.bookId
-                if book_id then
-                    shelf[#shelf + 1] = {
-                        book_id = tostring(book_id),
-                        title = info.title or entry.title or "",
-                        author = info.author or entry.author,
-                    }
-                end
-            end
-            local matched = matchShelf(shelf, title, author)
-            if #matched > 0 then
-                showBooks(matched, _("从书架选择书目"))
-                return
-            end
-            -- 书架没有：问一句再去书城翻，别默认就往书城搜。
-            require("ui.themes.widgets.confirm"):new{
-                text = T(_("书架中没有「%1」，要去书城搜索吗？"), Text.trim(title or "")),
-                ok_text = _("搜索书城"),
-                ok_callback = function() searchStore(title, author) end,
-                cancel_text = _("取消"),
-            }:show()
+        busy(_("正在读取书架…"), function(finish)
+            return client:shelfSyncAsync(function(wire, err)
+                finish(function()
+                    if not wire then
+                        searchStore(title, author)
+                        return
+                    end
+                    local shelf = {}
+                    for _idx, entry in ipairs(wire.books or {}) do
+                        local info = entry.bookInfo or entry
+                        local book_id = entry.bookId or info.bookId
+                        if book_id then
+                            shelf[#shelf + 1] = {
+                                book_id = tostring(book_id),
+                                title = info.title or entry.title or "",
+                                author = info.author or entry.author,
+                            }
+                        end
+                    end
+                    local matched = matchShelf(shelf, title, author)
+                    if #matched > 0 then
+                        showBooks(matched, _("从书架选择书目"))
+                        return
+                    end
+                    -- 书架没有：问一句再去书城翻，别默认就往书城搜。
+                    require("ui.themes.widgets.confirm"):new{
+                        text = T(_("书架中没有「%1」，要去书城搜索吗？"), Text.trim(title or "")),
+                        ok_text = _("搜索书城"),
+                        ok_callback = function() searchStore(title, author) end,
+                        cancel_text = _("取消"),
+                    }:show()
+                end)
+            end)
         end)
     end
 
@@ -251,12 +284,16 @@ function Link.listChapterMap(ui, link, on_done)
     local map = link.chapter_map or {}
     local source = Lender.get(link.source_id) --[[@as ParagraphReviewSource|nil]]
     if not source then return end
+    local linked = require("features.reviews.linked")
+    -- 两种键都要能读回本地章名：新记录用原始章名，早期记录用归一化结果。
     local local_by_key, entries = {}, {}
     for _idx, item in ipairs((ui.document and ui.document:getToc()) or {}) do
         local title = tostring(item.title or "")
-        if title ~= "" then local_by_key[require("features.reviews.linked").norm(title)] = title end
+        if title ~= "" then
+            local_by_key[title] = title
+            local_by_key[linked.norm(title)] = title
+        end
     end
-    local linked = require("features.reviews.linked")
     source:loadTocAsync({ source_id = link.source_id, stable_id = link.book_id }, function(remote_toc)
         remote_toc = remote_toc or {}
         local remote_by_uid = {}
@@ -290,10 +327,18 @@ function Link.listChapterMap(ui, link, on_done)
                         targets[#targets + 1] = {
                             text = string.format("%d. %s", _idx2, ch.title or ""),
                             callback = function()
-                                map[entry.key] = tostring(ch.uid or "")
-                                link.chapter_map = map
-                                require("utils.settings").save("features.reviews",
-                                    require("utils.settings").get("features.reviews"))
+                                linked.mapSet(link, entry.local_title, tostring(ch.uid or ""))
+                                -- 写回 sidecar：Linked.list 每次重新 readSetting，
+                                -- 只改内存的话改完就丢。
+                                local links = {}
+                                for _idx3, item in ipairs(linked.list(ui)) do
+                                    if item.source_id == link.source_id
+                                            and item.book_id == link.book_id then
+                                        item = link
+                                    end
+                                    links[#links + 1] = item
+                                end
+                                linked.set(ui, links)
                                 repaint(ui)
                                 if on_done then on_done() end
                             end,

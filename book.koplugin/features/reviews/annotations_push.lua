@@ -67,11 +67,12 @@ end
 ---@param items table[] 当前整本快照
 ---@param pushed table[]|nil 上次推送时的快照
 ---@param link ReviewLink
----@param norm fun(title: string): string
 ---@return table<string, table[]> grouped 章 uid → 有变化的标注
 ---@return integer changed 有变化的章数
-local function groupChanged(items, pushed, link, norm)
-    local map = link.chapter_map or {}
+local function groupChanged(items, pushed, link)
+    -- 章名 → 该来源章 uid 一律走 Linked.mapGet：它既认原始章名的键，也认早期存的
+    -- 归一化键，自己拼 map[norm(title)] 会漏掉前者。
+    local Linked = require("features.reviews.linked")
     -- 上次推送时各条的状态：键 → 内容摘要，用来判断「这一条变了没有」。
     local before = {}
     for _idx, item in ipairs(pushed or {}) do
@@ -88,7 +89,7 @@ local function groupChanged(items, pushed, link, norm)
             -- 墓碑每次都要发（云端删掉才算数），但只发这次新出现的那些。
             if changed then
                 local title = tostring(item.chapter or "")
-                local uid = title ~= "" and map[norm(title)] or nil
+                local uid = Linked.mapGet(link, title)
                 if uid and uid ~= "" then
                     tombstones[#tombstones + 1] = item
                     grouped[uid] = grouped[uid] or {}
@@ -99,7 +100,7 @@ local function groupChanged(items, pushed, link, norm)
             local text = item.text
             if type(text) == "string" and text ~= "" and type(item.pos0) == "string" then
                 local title = tostring(item.chapter or "")
-                local uid = title ~= "" and map[norm(title)] or nil
+                local uid = Linked.mapGet(link, title)
                 if uid then
                     grouped[uid] = grouped[uid] or {}
                     table.insert(grouped[uid], item)
@@ -112,7 +113,7 @@ local function groupChanged(items, pushed, link, norm)
         local key = itemKey(item)
         if key and not seen[key] then
             local title = tostring(item.chapter or "")
-            local uid = title ~= "" and map[norm(title)] or nil
+            local uid = Linked.mapGet(link, title)
             if uid then grouped[uid] = grouped[uid] or {} end
         end
     end
@@ -155,7 +156,6 @@ end
 ---   source_id: string 本地书来源 id,
 ---   stable_id: string 本地书 id,
 ---   chapter_html: fun(pos0: string): string|nil 取该标注所属章节的 HTML,
----   norm: fun(title: string): string,
 ---   done: fun(ok: boolean, pushed: integer, err: string|nil),
 --- }
 ---@return { cancel: fun() }|nil
@@ -172,7 +172,7 @@ function AnnotationsPush.run(opts)
     -- 上次成功上报的快照；没有就是第一次，全部算变化。
     local pushed_payload = NoteDB.pushedPayload(opts.source_id, opts.stable_id)
     local pushed_items = pushed_payload and Normalize.decode(pushed_payload) or nil
-    local grouped, changed = groupChanged(items, pushed_items, link, opts.norm)
+    local grouped, changed = groupChanged(items, pushed_items, link)
     local chapters = {}
     for uid, list in pairs(grouped) do
         -- 只带非墓碑条目去推送：墓碑走来源的删除通道，这里先不发。

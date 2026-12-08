@@ -19,6 +19,7 @@ local ChapterMode = require("reader.session.chapter")
 local Toc = require("reader.session.toc")
 local Guard = require("ui.guard")
 local _ = require("gettext")
+local T = require("ffi/util").template
 
 ---@class BookReaderSession
 ---@field _snapshot ReaderSessionSnapshot|nil
@@ -445,7 +446,6 @@ local function syncReading(plugin, span)
                 local frag = tostring(pos0):match("DocFragment%[(%d+)%]")
                 return frag and snap.htmls[frag] or nil
             end,
-            norm = require("features.reviews.linked").norm,
             done = function(ok, pushed, err)
                 if not ok then
                     require("utils.log").warn("book.reviews local notes failed", pushed, err)
@@ -628,31 +628,60 @@ local function syncReading(plugin, span)
                     reportLocalNotes(target.owner, plugin.ui, identity, target.link, true)
                 end
             end
-            -- 每个来源独立的完成计数；全部走完再回主流程。
-            local pending = #targets
-            local function step(index)
-                if index > #targets then return end
-                local target = targets[index]
-                local owner, link = target.owner, target.link
-                local function next_target()
-                    pending = pending - 1
-                    step(index + 1)
-                end
-                local function doNotes()
-                    if link.report_notes == true and type(owner.syncNotesAsync) == "function" then
-                        reportLocalNotes(owner, plugin.ui, identity, link)
+            -- 每个来源独立计数；全部走完才算这一轮上报结束。
+            ---@param done fun(result: table)
+            ---@param progress fun(text: string|nil, count: integer|nil, total: integer|nil)|nil 上报进度
+            local function run(done, progress)
+                local pending, finished_n = #targets, 0
+                local function step(index)
+                    if index > #targets then return end
+                    local target = targets[index]
+                    local owner, link = target.owner, target.link
+                    local function next_target()
+                        pending = pending - 1
+                        finished_n = finished_n + 1
+                        -- 每报完一个来源就推一格。文字里别再写 "1/2"：任务详情本身
+                        -- 会把 count/total 拼在后面，再写一遍就成了「1/2 1/2」。
+                        if progress then
+                            progress(T(_("已上报 %1 个来源"), finished_n), finished_n, #targets)
+                        end
+                        step(index + 1)
+                        if pending == 0 then done({ ok = true }) end
                     end
-                    next_target()
+                    local function doNotes()
+                        if link.report_notes == true and type(owner.syncNotesAsync) == "function" then
+                            reportLocalNotes(owner, plugin.ui, identity, link)
+                        end
+                        next_target()
+                    end
+                    if link.report_progress == true and type(owner.putProgressAsync) == "function" then
+                        reportLocalProgress(owner, plugin.ui, identity, doNotes)
+                    elseif link.report_hours == true and type(owner.putProgressAsync) == "function" then
+                        reportLocalHoursOnly(owner, plugin.ui, identity, doNotes)
+                    else
+                        doNotes()
+                    end
                 end
-                if link.report_progress == true and type(owner.putProgressAsync) == "function" then
-                    reportLocalProgress(owner, plugin.ui, identity, doNotes)
-                elseif link.report_hours == true and type(owner.putProgressAsync) == "function" then
-                    reportLocalHoursOnly(owner, plugin.ui, identity, doNotes)
-                else
-                    doNotes()
-                end
+                step(1)
             end
-            step(1)
+            -- 进后台任务队列：上报要拉章节原文 / 走几趟网络，几秒到几十秒都有可能。
+            -- 关书时不该把界面卡在这里，用户在「后台任务」里能看到进度和完成状态。
+            -- 队列忙不过来（同类任务正在跑 / 队列满）就退回前台直跑，保证不丢这次上报。
+            local Tasks = require("workers.tasks")
+            -- 标题里点明「本地书」：后台任务里和源书自己的同步同名同 kind，
+            -- 不标出来分不清这次推的是哪个。
+            local label = T(_("本地书 · 上报阅读进度（%1 处）"), #targets)
+            local task = Tasks.enqueue{
+                key = "local-report\0" .. tostring(identity.source_id) .. "\0" .. tostring(identity.stable_id),
+                kind = "sync", title = label,
+                run = function(report, finish)
+                    report(_("正在上报本地书进度"), 0, #targets)
+                    run(finish, report)
+                end,
+            }
+            if not task then
+                run(function() end)
+            end
             return
         end
         -- 源书：走它自己的进度同步。

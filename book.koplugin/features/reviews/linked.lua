@@ -220,7 +220,9 @@ end
 --- 去掉开头的「章 / 回 / 节」。
 --- 不能用 "^[章回节]" 这种字符类：Lua 的 [...] 是按**字节**匹配多字节字符的，
 --- 一个「章」会被拆成三个候选字节，命中只删掉首字节，剩下两个残字节（章变 乱码）。
-local CHAPTER_UNITS = { "章", "回", "节" }
+-- 「课」也是常见分节单位（教材 / 科普类），
+-- 不认它时「第2课 xxx」归一化成「2课xxx」，和云端的「2xxx」对不上。
+local CHAPTER_UNITS = { "章", "回", "节", "课" }
 local function stripUnit(s)
     for _i, unit in ipairs(CHAPTER_UNITS) do
         if s:sub(1, #unit) == unit then return s:sub(#unit + 1) end
@@ -242,6 +244,40 @@ local function norm(title)
     return tostring(tonumber(num)) .. rest
 end
 Linked.norm = norm
+
+--- 查一章的映射。
+---
+--- chapter_map 的键是**原始**本地章名；早期版本存的是归一化后的结果，所以原文查不到
+--- 时再按归一化查一次，老记录照样命中。所有读 chapter_map 的地方都走这里。
+---@param link ReviewLink
+---@param title string 本地章名（原文）
+---@return string|nil uid 该来源这一章的 uid
+function Linked.mapGet(link, title)
+    local map = link and link.chapter_map
+    local name = tostring(title or "")
+    if not map or name == "" then return nil end
+    local uid = map[name] or map[norm(name)]
+    return (type(uid) == "string" and uid ~= "") and uid or nil
+end
+
+--- 记一章的映射（键用原始章名：sidecar 里看得懂，norm 以后改动也不会让旧映射失效）。
+---@param link ReviewLink
+---@param title string 本地章名（原文）
+---@param uid string 该来源这一章的 uid
+function Linked.mapSet(link, title, uid)
+    local name = tostring(title or "")
+    if name == "" or tostring(uid or "") == "" then return end
+    link.chapter_map = link.chapter_map or {}
+    link.chapter_map[name] = tostring(uid)
+end
+
+--- 这一章有没有绑定过。
+---@param link ReviewLink
+---@param title string 本地章名（原文）
+---@return boolean
+function Linked.mapHas(link, title)
+    return Linked.mapGet(link, title) ~= nil
+end
 
 --- 第 page 页所在的本地目录标题：每一层取页码不超过 page 的最后一项（章、节各一个）。
 ---@param toc table[] document:getToc()（带 page、depth）
@@ -628,10 +664,7 @@ end
 ---@param ui table|nil ReaderUI；给了才把新确定的映射写回 sidecar
 local function chapterOf(link, remote_toc, local_title, ui)
     if tostring(local_title or "") == "" then return nil end
-    local map = link.chapter_map
-    -- 键存**原始**章名（sidecar 里看得懂，norm 以后改了也不会让旧映射全失效）。
-    -- 早期版本存的是 norm 之后的结果，退回按归一化再查一次，老记录照样能命中。
-    local mapped = map and (map[local_title] or map[norm(local_title)])
+    local mapped = Linked.mapGet(link, local_title)
     if mapped then
         for _idx, chapter in ipairs(remote_toc) do
             if tostring(chapter.uid or "") == mapped then return chapter end
@@ -639,8 +672,7 @@ local function chapterOf(link, remote_toc, local_title, ui)
     end
     local best = Linked.bySimilarity(remote_toc, local_title)
     if best then
-        link.chapter_map = link.chapter_map or {}
-        link.chapter_map[local_title] = tostring(best.uid or "")
+        Linked.mapSet(link, local_title, tostring(best.uid or ""))
         -- 写回 sidecar：Linked.list 每次都重新 readSetting，只改内存里这个对象的话
         -- 下次读回来还是旧的，映射等于没存 —— 表现就是每次开书都从头再配一遍。
         if ui then
@@ -744,10 +776,31 @@ function Linked.entries(ui, source, link, toc, cache, redraw)
     local at = (page - 1) / document:getPageCount()
     local titles = Linked.titlesAt(document:getToc() or {}, page)
     -- 先看 chapter_map 有没有当前页这一章：自动或手动确定的映射最准，命中就不再多拉别的章。
-    local picked
+    local picked, picked_depth
     for i = #titles, 1, -1 do
         local chapter = chapterOf(link, toc, titles[i], ui)
-        if chapter then picked = chapter break end
+        if chapter then picked, picked_depth = chapter, i break end
+    end
+    -- 云端一章往往盖住本地的整段小节：EPUB 是「第2章 → 第2课/第3课…」两层，
+    -- 而云端只有「第2章」这一章。上面命中的可能是上层标题，进度库记的却是最深那层
+    -- （「第2课 …」），只映射上层的话上报时按深层名查不到。所以把命中的这一层
+    -- 及其所有子层都指到同一章。
+    if picked and picked_depth and picked_depth < #titles then
+        for i = picked_depth + 1, #titles do
+            if not Linked.mapHas(link, titles[i]) then
+                Linked.mapSet(link, titles[i], tostring(picked.uid or ""))
+            end
+        end
+        if ui then
+            local links = {}
+            for _idx, item in ipairs(Linked.list(ui)) do
+                if item.source_id == link.source_id and item.book_id == link.book_id then
+                    item = link
+                end
+                links[#links + 1] = item
+            end
+            Linked.set(ui, links)
+        end
     end
     local chapters = picked and { picked } or Linked.candidates(toc, titles, at)
     if not picked and #chapters > 0 then
@@ -755,8 +808,7 @@ function Linked.entries(ui, source, link, toc, cache, redraw)
         -- 弹云端目录让用户手动选，选完重画。每章只弹一次，别翻页时反复弹。
         local any_mapped = false
         for i = #titles, 1, -1 do
-            if link.chapter_map
-                    and (link.chapter_map[titles[i]] or link.chapter_map[norm(titles[i])]) then
+            if Linked.mapHas(link, titles[i]) then
                 any_mapped = true
                 break
             end
@@ -822,8 +874,7 @@ function Linked.pickChapter(ui, link, remote_toc, on_done)
             text = string.format("%d. %s", i, chapter.title or ""),
             callback = function()
                 if local_title ~= "" then
-                    link.chapter_map = link.chapter_map or {}
-                    link.chapter_map[local_title] = tostring(chapter.uid or "")
+                    Linked.mapSet(link, local_title, tostring(chapter.uid or ""))
                     -- 写回 sidecar，否则 Linked.list 下次读回来没有这条映射，
                     -- 同一章每次开书都要再问一遍。
                     local links = {}
@@ -906,13 +957,6 @@ function Linked.target(ui, cache, redraw)
             and source:configured() and source:paragraphReviewsEnabled()
         local want_own = link.pull_own_notes == true and source ~= nil
             and source:configured() and type(source.pullNotesAsync) == "function"
-        require("utils.log").info("book.reviews link check", tostring(link.source_id),
-            "book_id", tostring(link.book_id),
-            "resolved", source ~= nil,
-            "pull_reviews", tostring(link.pull_reviews),
-            "configured", source ~= nil and tostring(source:configured()) or "-",
-            "enabled", source ~= nil and tostring(source:paragraphReviewsEnabled()) or "-",
-            "want_reviews", tostring(want_reviews))
         if want_reviews or want_own then
             targets[#targets + 1] = linkTarget(ui, link, source, cache, redraw)
         end
@@ -1079,6 +1123,8 @@ function Linked.reportTargetAsync(source_id, stable_id, source, link, cb, opts)
     local titles = { title }
 
     local function deliver(toc)
+        -- 进度库记的是本地那一章的原名；chapter_map 里可能有它（entries 里按层补过），
+        -- 查不到再按章名相似度兜底。
         local picked = chapterOf(link, toc, titles[1], nil)
         if not picked then return false end
         cb{
