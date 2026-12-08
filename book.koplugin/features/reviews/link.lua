@@ -418,6 +418,17 @@ function Link.open(ui)
                     _("需云端原文以定位"))
             end
         end
+        -- 聚合源只回报阅读进度。大灰狼的进度只能挂在书架条目上（last_chapter_item_id），
+        -- 没有独立的云进度接口，所以它依赖「大灰狼账号配好 + 同步大灰狼书架开着」——
+        -- 这正是源自己声明在 capabilities().shelf_push 里的条件，与书架推脏同一个开关。
+        -- 不满足时整项不出现：那个状态下进度根本写不上去，列出来只会点一次错一次。
+        if id == "juhe" then
+            local owner = Lender.get(id)
+            local caps = owner and type(owner.capabilities) == "function" and owner:capabilities() or nil
+            if caps and caps.shelf_push == true then
+                items[#items + 1] = linkItem("report_progress", _("上报阅读进度"))
+            end
+        end
         items[#items + 1] = { text = _("解除关联"), callback = function()
             local kept = {}
             for _idx, link in ipairs(readLinks(ui, identity)) do
@@ -447,7 +458,8 @@ function Link.open(ui)
     end
 
     local items = {}
-    for _idx, item in ipairs(Lender.list()) do
+    local list = Lender.list()
+    for _idx, item in ipairs(list) do
         local mine
         for _jdx, link in ipairs(links) do
             if link.source_id == item.id then mine = link end

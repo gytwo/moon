@@ -37,6 +37,7 @@ local _ = require("gettext")
 ---@field request table|nil 当前异步请求的身份
 ---@field fetch_cancel CancelHandle|nil
 ---@field search string|nil
+---@field search_opts BookSourceSearchOptions|nil 用户在搜索框上方选附加选项的结果，按源 id 分开存
 ---@field page number
 ---@field page_size number
 ---@field total number
@@ -267,6 +268,24 @@ function Store:build(ctx, state, opts)
         text = current.name,
         on_pick = function(anchor) self:pickProvider(anchor) end,
     } or nil
+    -- 源自己声明搜索 / 取数走哪些后端（书山 / 大灰狼）：有得选才画这个按钮。
+    -- 没声明或只有一个可用值时整块不出现 —— 没得切就没必要占位置。
+    do
+        local src = current and current.source
+        local declared = type(src) == "table" and type(src.searchOptions) == "function"
+            and src:searchOptions() or nil
+        local items
+        for _i, opt in ipairs(type(declared) == "table" and declared or {}) do
+            if opt.id == "backend" then items = opt.items break end
+        end
+        if type(items) == "table" and #items > 1 then
+            -- items[1] 就是源设置里的当前值（源自己把它排在最前），按钮照它显示。
+            opts.backend = {
+                text = items[1].text,
+                on_pick = function(anchor) self:pickBackend(anchor, items, items[1].text) end,
+            }
+        end
+    end
     opts.search_only = true
     opts.show_status = false
     opts.on_open = function(item)
@@ -319,6 +338,47 @@ function Store:pickProvider(anchor)
     }:show()
 end
 
+--- 搜索后端下拉；换后端保留搜索词，按新后端重搜。
+--- 状态存 Store 实例上（self.search_opts），搜索时原样交给源的 searchAsync。
+---@param anchor table 按钮矩形
+---@param items { value: string, text: string }[] 源给的可选项
+---@param current_text string 当前显示的名字
+--- 搜索后端下拉；换后端写回源自己的设置，然后按新后端重搜。
+---
+--- 和设置页「书城搜索」是同一个键：源负责存，月读不碰它的设置文件。
+---@param anchor table 按钮矩形
+---@param items { value: string, text: string }[] 源给的可选项
+---@param current_text string 当前显示的名字
+function Store:pickBackend(anchor, items, current_text)
+    local provider = self:provider()
+    local source = provider and provider.source
+    local list = {}
+    local picked = items[1].value
+    for _i, it in ipairs(items) do
+        if it.text == current_text then picked = it.value break end
+    end
+    for i, it in ipairs(items) do
+        list[i] = {
+            text = it.text,
+            checked = it.value == picked,
+            callback = function()
+                if type(source) == "table" and type(source.setSearchBackend) == "function" then
+                    local ok = source:setSearchBackend(it.value)
+                end
+                -- 走 browse()：它内部 desktop:updateView()，按钮文案跟着重画，
+                -- 搜索词保持不变，等于按新后端重搜一次。
+                self:browse()
+            end,
+        }
+    end
+    require("ui.themes.widgets.list"):new{
+        centered = true,
+        anchor = anchor,
+        inner_width = require("ui.themes").px(160),
+        items = list,
+    }:show()
+end
+
 --- 丢弃已加载结果回第一页并重建；change 在清空后改写 trail。
 ---@param change fun(trail: table[])|nil
 function Store:browse(change)
@@ -337,14 +397,27 @@ end
 function Store:applySearch(query)
     self.search = query and query ~= "" and query or nil
     self.trail, self.node = {}, nil
+    local picked = {}
+    for id, v in pairs(self.search_opts or {}) do picked[#picked + 1] = tostring(id) .. "=" .. tostring(v) end
+    table.sort(picked)
+    local provider = self:provider()
     self:browse()
 end
 
---- 弹出搜索框。
-function Store:showSearch()
-    self.desktop.library:showSearch(function(query)
-        self:applySearch(query)
-    end, self.search)
+--- 弹搜索框。
+---
+--- 搜索用哪个后端 / 平台由工具条上的按钮决定（见 Store:pickBackend），
+--- 这里只收关键词。选项不放在弹窗里：弹窗控件建好之后改不了文案，
+--- 选完得重建整个框，状态和焦点都会乱。
+---@param carry_query string|nil 重建时带回来的输入文字；缺省用上次搜索的词
+function Store:showSearch(carry_query)
+    local dialog = require("ui.themes.widgets.input"):new{
+        title = _("搜索书籍"),
+        fields = { { text = carry_query or self.search or "", hint = _("书名或作者") } },
+        ok_text = _("搜索"),
+        callback = function(query) self:applySearch(query) end,
+    }
+    dialog:show()
 end
 
 --- 同步 page_size（与图书馆同网格公式；不碰图书馆实例）；容量变化时丢弃当前页切片。
@@ -409,6 +482,12 @@ function Store:fetch(continuation)
     self.request = request
     local browsing = search == "" and self:browsable() ~= nil
     local function onResult(res, err)
+        if res then
+            local names = {}
+            for _i, b in ipairs(res.data or {}) do
+                names[#names + 1] = string.format("%d.%s", _i, tostring(b.title))
+            end
+        end
         if self.request ~= request or desktop.closed or desktop.tab ~= self.name
             or (self.search or "") ~= search
             or self.trail[#self.trail] ~= top then
@@ -458,7 +537,10 @@ function Store:fetch(continuation)
             continuation = continuation,
         }, onResult)
     else
-        handle = StoreCache.search(provider.id, provider.source, search, onResult)
+        local picked = {}
+        for id, v in pairs(self.search_opts or {}) do picked[#picked + 1] = tostring(id) .. "=" .. tostring(v) end
+        table.sort(picked)
+        handle = StoreCache.search(provider.id, provider.source, search, onResult, self.search_opts)
     end
     if self.request == request then
         self.fetch_cancel = handle

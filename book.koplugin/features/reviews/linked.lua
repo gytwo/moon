@@ -20,6 +20,7 @@ xpointer 与排版无关，找到一次一直有效。扫一页在 Kindle 上要
 local PageMarks = require("reader.page_marks")
 local UIManager = require("ui/uimanager")
 local logger = require("utils.log")
+local _ = require("gettext")
 
 local Linked = {}
 

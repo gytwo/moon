@@ -88,9 +88,9 @@ local function through(cache_key, source_id, load, cb)
         -- 解不开，或有 id 已不在书库（彻底删除撕行）：作废这条并现拉。
         -- 现拉结果直接回给调用方，并 rememberMany；下一轮未命中时再写入新缓存。
         Cache.forget(cache_key)
-        fallback = load(function(fresh, err)
+        fallback = load(function(fresh, err2)
             if not fresh then
-                cb(nil, err)
+                cb(nil, err2)
                 return
             end
             BookStore.rememberMany(fresh.data or {})
@@ -117,14 +117,36 @@ function StoreCache.browse(source_id, browser, opts, cb)
 end
 
 --- 书城搜索读穿。source_id 同上，显式传入。
+---
+--- opts 是源自己声明的搜索选项（searchOptions）里用户选的值，原样交给 searchAsync。
+--- 它决定搜索结果，所以必须并进缓存键：否则换了搜索源 / 平台，命中上一次的旧结果。
 ---@param source_id string
 ---@param searcher table 带 searchAsync 的实现
 ---@param keyword string
 ---@param cb fun(res: { data: Book[] }|nil, err: string|nil)
+---@param opts BookSourceSearchOptions|nil
 ---@return { cancel: fun() }
-function StoreCache.search(source_id, searcher, keyword, cb)
-    return through(key("search", source_id, keyword), source_id, function(done)
-        return searcher:searchAsync(keyword, done)
+function StoreCache.search(source_id, searcher, keyword, cb, opts)
+    -- 缓存键必须带上「会影响结果、但不在 keyword 里」的一切：
+    --   1. opts —— 调用方传来的选项（平台等）；
+    --   2. 源自己的状态 —— 搜哪个后端这类设置存在源那边，月读看不见。
+    --      不带它的话，换了后端仍旧命中上一次的缓存，看起来就像切换没生效。
+    local parts = {}
+    if type(opts) == "table" then
+        local ids = {}
+        for id in pairs(opts) do ids[#ids + 1] = tostring(id) end
+        table.sort(ids)
+        for _idx, id in ipairs(ids) do parts[#parts + 1] = id .. "=" .. tostring(opts[id]) end
+    end
+    if type(searcher) == "table" and type(searcher.searchCacheStamp) == "function" then
+        local ok, stamp = pcall(searcher.searchCacheStamp, searcher)
+        if ok and tostring(stamp or "") ~= "" then parts[#parts + 1] = tostring(stamp) end
+    end
+    local picked = table.concat(parts, "&")
+    local arg = picked == "" and keyword or (keyword .. "\0" .. picked)
+    local full_key = key("search", source_id, arg)
+    return through(full_key, source_id, function(done)
+        return searcher:searchAsync(keyword, done, opts)
     end, cb)
 end
 

@@ -382,16 +382,20 @@ local function syncReading(plugin, span)
     local pushed = false
     -- 标注来源章节 HTML 的快照：关书流程里同步取好，异步那一步只读它。
     -- 标注条目本身取自 notes 表（.sdr 的库内镜像，含删除墓碑），不在这里读 ui。
-    local local_notes_snapshot
+    local local_notes_snapshots
     --- 本地书把标注推给关联来源：逐章换算成来源的字符区间再上传。
     --- 必须在进度那条之后跑：两者都要来源章节原文，先跑的那条会把它拉下来缓存住。
     ---@param owner table 关联来源
     ---@param ui table ReaderUI
     ---@param id BookIdentity
-    local function reportLocalNotes(owner, ui, id)
+    ---@param link table|nil 已解析好的关联项；不给就按 owner.id 现查
+    local function reportLocalNotes(owner, ui, id, link)
         -- 章节 HTML 必须现在同步取：这一步排在进度上报之后，异步回来时
         -- ui.document 可能已经拆了。
-        if not local_notes_snapshot then
+        -- 快照按 owner.id 分开：一本书可能同时关联多个来源，各自推送自己的那份，
+        -- 共用一个 snapshot 会让第二个来源拿着第一个的 link 去推。
+        local snap = local_notes_snapshots and local_notes_snapshots[owner.id]
+        if not snap then
             local htmls, doc = {}, ui and ui.document
             local items = require("book.note.normalize").decode(
                 (require("book.note_db").get(id.source_id, id.stable_id, 0) or {}).payload
@@ -408,14 +412,16 @@ local function syncReading(plugin, span)
                     end
                 end
             end
-            local Linked = require("features.reviews.linked")
-            local link
-            for _idx, item in ipairs(Linked.list(ui)) do
-                if item.source_id == owner.id and item.book_id then link = item break end
+            if not link then
+                local Linked = require("features.reviews.linked")
+                for _idx, item in ipairs(Linked.list(ui)) do
+                    if item.source_id == owner.id and item.book_id then link = item break end
+                end
             end
-            local_notes_snapshot = { htmls = htmls, link = link }
+            local_notes_snapshots = local_notes_snapshots or {}
+            snap = { htmls = htmls, link = link }
+            local_notes_snapshots[owner.id] = snap
         end
-        local snap = local_notes_snapshot
         if not snap.link then
             require("utils.log").warn("book.reviews local notes no link", owner.id)
             return
@@ -513,21 +519,28 @@ local function syncReading(plugin, span)
                 chapter_idx = target.idx,
                 source = owner,
             }
-            owner:putProgressAsync(remote, {
-                fraction = target.book_fraction,
-                chapter_idx = target.idx,
-                chapter_fraction = target.chapter_fraction,
-            }, function(ok, push_err)
-                if restore then restore() end
-                if not ok then
-                    require("utils.log").warn("book.progress local report failed", push_err)
-                else
-                    require("utils.log").info("book.progress local reported",
-                        "chapter", target.idx, "book", target.book_fraction,
-                        "in_chapter", target.chapter_fraction)
-                end
-                if on_done then on_done() end
+            local ok_call, job_or_err = pcall(function()
+                return owner:putProgressAsync(remote, {
+                    fraction = target.book_fraction,
+                    chapter_idx = target.idx,
+                    chapter_fraction = target.chapter_fraction,
+                }, function(ok, push_err)
+                    if restore then restore() end
+                    if not ok then
+                        require("utils.log").warn("book.progress local report failed", push_err)
+                    else
+                        require("utils.log").info("book.progress local reported",
+                            "chapter", target.idx, "book", target.book_fraction,
+                            "in_chapter", target.chapter_fraction)
+                    end
+                    if on_done then on_done() end
+                end)
             end)
+            if not ok_call then
+                require("utils.log").warn("book.progress local report threw", tostring(job_or_err))
+                if restore then restore() end
+                if on_done then on_done() end
+            end
         end)
     end
     --- 本地书关联了段评来源、且开了对应上报时，用那个源替掉本地源。
@@ -539,40 +552,49 @@ local function syncReading(plugin, span)
     --- identity.report_source 压根没设过，后面点开也走不到这里。
     ---@return table|nil owner
     ---@return ReviewLink|nil link
-    local function reportTarget()
-        if not identity or identity.chapter_idx then return nil end
+    --- 本地书关联的所有「要替它上报」的来源。
+    ---
+    --- 一本书可以同时关联多个来源（微信读书 + 聚合源），每个都应该各自收到进度 ——
+    --- 只挑一个上报，另一个就永远不知道用户读到哪里了。
+    --- 不写死 weread：聚合源也能报进度（它把进度写进大灰狼书架条目）。
+    ---@return { owner: table, link: table }[]
+    local function reportTargets()
+        if not identity or identity.chapter_idx then return {} end
         local Linked = require("features.reviews.linked")
-        local link
+        local out = {}
         for _idx, item in ipairs(Linked.list(plugin.ui)) do
-            if item.source_id == "weread" and item.book_id
-                    and (item.report_hours == true or item.report_progress == true
-                        or item.report_notes == true) then
-                link = item
-                break
+            if item.book_id and (item.report_hours == true or item.report_progress == true
+                    or item.report_notes == true) then
+                local owner = require("source.registry").resolve(item.source_id)
+                if owner then out[#out + 1] = { owner = owner, link = item } end
             end
         end
-        if not link then return nil end
-        local owner = identity.report_source
-        if not owner or owner.id ~= "weread" then
-            owner = require("source.registry").resolve("weread")
-        end
-        if not owner then return nil end
-        return owner, link
+        return out
     end
 
-    --- 本地书关联了段评来源、且开了对应上报时，用那个源替掉本地源。
-    --- 每次现读关联项：书里改开关是即时的，开书时算好的那份会过期。
+    --- 按档位筛出要上报的来源。
     ---@param field string report 表里的字段名（hours / progress / notes）
-    ---@return table|nil 目标源（开了且确有该方法才返回）
-    local function reportSource(field)
-        local owner, link = reportTarget()
-        if not owner then return nil end
-        -- 互斥兜底：两档都开着时以进度为准（进度那条也带时长，不会丢）。
-        if field == "hours" and link.report_progress == true then return nil end
-        local on = field == "hours" and link.report_hours
-            or field == "progress" and link.report_progress
-            or field == "notes" and link.report_notes
-        return on == true and owner or nil
+    ---@return { owner: table, link: table }[]
+    local function reportSources(field)
+        local out = {}
+        for _idx, target in ipairs(reportTargets()) do
+            local link, owner = target.link, target.owner
+            -- 互斥兜底：两档都开着时以进度为准（进度那条也带时长，不会丢）。
+            local on
+            if field == "hours" then
+                on = link.report_hours == true and link.report_progress ~= true
+            elseif field == "progress" then
+                on = link.report_progress == true
+            else
+                on = link.report_notes == true
+            end
+            -- 源得真有对应的方法，否则报不了。
+            local method = field == "notes" and "syncNotesAsync" or "putProgressAsync"
+            if on and type(owner[method]) == "function" then
+                out[#out + 1] = target
+            end
+        end
+        return out
     end
     local function pushProgress()
         if pushed then return end
@@ -583,23 +605,36 @@ local function syncReading(plugin, span)
         --   只报时间   → 时长 + 来源已有的坐标，不去下章节原文（风险最小）
         --   时间和进度 → 时长 + 本地真实位置，要下原文才能换算字符偏移
         -- 标注排在其后：两条都要来源章节原文，先跑的这条会把它拉下来缓存住。
-        local notes = reportSource("notes")
-        local hours = reportSource("hours")
-        local report = reportSource("progress")
-        local function thenNotes()
-            if notes then reportLocalNotes(notes, plugin.ui, identity) end
-        end
-        if hours then
-            reportLocalHoursOnly(hours, plugin.ui, identity, thenNotes)
-            return
-        end
-        if report then
-            reportLocalProgress(report, plugin.ui, identity, thenNotes)
-            return
-        end
-        -- 本地书只有标注那档开着：档位分支都进不来，直接走标注。
-        if notes then
-            thenNotes()
+        --
+        -- 一本书可能同时关联多个来源（微信读书 + 聚合源），每个都各报一次：
+        -- 只挑一个报，另一个就永远停在旧位置。
+        local targets = reportTargets()
+        if #targets > 0 then
+            -- 每个来源独立的完成计数；全部走完再回主流程。
+            local pending = #targets
+            local function step(index)
+                if index > #targets then return end
+                local target = targets[index]
+                local owner, link = target.owner, target.link
+                local function next_target()
+                    pending = pending - 1
+                    step(index + 1)
+                end
+                local function doNotes()
+                    if link.report_notes == true and type(owner.syncNotesAsync) == "function" then
+                        reportLocalNotes(owner, plugin.ui, identity, link)
+                    end
+                    next_target()
+                end
+                if link.report_progress == true and type(owner.putProgressAsync) == "function" then
+                    reportLocalProgress(owner, plugin.ui, identity, doNotes)
+                elseif link.report_hours == true and type(owner.putProgressAsync) == "function" then
+                    reportLocalHoursOnly(owner, plugin.ui, identity, doNotes)
+                else
+                    doNotes()
+                end
+            end
+            step(1)
             return
         end
         -- 源书：走它自己的进度同步。
@@ -620,10 +655,19 @@ local function syncReading(plugin, span)
         end)
         lap("progress")
         require("reader.session.note").save(plugin.ui, identity, nil, function(ok)
-            local target = ok and (reportSource("notes") or source)
-            if target and target.syncNotesAsync then
+            if not ok then return end
+            -- 开了「上报标注」的关联来源各推一次；一个都没开就走源自己。
+            local pushed_any = false
+            for _idx, target in ipairs(reportSources("notes")) do
+                pushed_any = true
                 -- 关书只推脏注解；完整 pull 留给下次 ReaderReady，避免未收敛远端盖本地。
-                target:syncNotesAsync({
+                target.owner:syncNotesAsync({
+                    identity = identity,
+                    dirty_only = true,
+                }, function() end)
+            end
+            if not pushed_any and source and source.syncNotesAsync then
+                source:syncNotesAsync({
                     identity = identity,
                     dirty_only = true,
                 }, function() end)
@@ -637,7 +681,7 @@ local function syncReading(plugin, span)
         done_stats = true
         -- 本地书只要开了任意一档（含只开标注）都由 pushProgress 分流。
         -- 这里现读开关：书里刚点开的那一档也要在本次关书就生效。
-        if reportTarget() then
+        if #reportTargets() > 0 then
             pushProgress()
             return
         end

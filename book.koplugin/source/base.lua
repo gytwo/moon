@@ -40,6 +40,19 @@ shelf_cache 是唯一不配 supports* 的：可选方法 shelfCache 自身声明
 ---@field active string|nil
 ---@field title string|nil 折叠菜单标题，缺省为「更多」
 
+--- 书城搜索的一个附加选项：搜索框上方一行单选。
+--- 由源自己给出（searchOptions），月读只负责画行、记住用户选的值，
+--- 搜索时按选项 id 原样放进 opts 交回源的 searchAsync —— 选什么有意义只有源知道。
+---@class BookSearchOption
+---@field id string 选项键，也是 searchAsync 的 opts 里的键
+---@field title string 行标题（如「搜索源」「平台」）
+---@field items { value: string, text: string }[] 可选值；第一项是默认（用户没动过就用它）
+---@field subtitle string|nil 行副标题
+
+--- searchAsync 的第三参：{ [选项 id] = 用户选中的 value }。
+--- 用户没选过时不会出现该键，源应当按自己的默认值处理。
+---@alias BookSourceSearchOptions table<string, string>
+
 ---@class SourceCapabilities
 ---@field scrape boolean 支持把外部元数据写入本地书籍记录（仅 local 为 true）
 ---@field edit boolean 支持编辑展示元信息（仅 local 为 true）
@@ -162,7 +175,9 @@ shelf_cache 是唯一不配 supports* 的：可选方法 shelfCache 自身声明
 ---@field resetAccountAnnotations? fun(self: BookSource, annotations: table[]): table[] 换号只撤销旧账号同步标识和删除意图，保留正文与坐标
 ---@field syncStatsAsync fun(self: BookSource, opts: { dirty_only?: boolean }|nil, cb: fun(result: SyncResult|nil, err: any)): table|nil 双向收敛统计
 ---@field deleteBookAsync fun(self: BookSource, identity: BookIdentity, cb: fun(ok: boolean, err: string|nil)): table|nil 本地优先删除（清缓存 + 墓碑），远端真删归 syncBooksAsync
----@field searchAsync fun(self: BookSource, keyword: string, cb: fun(res: { data: Book[] }|nil, err: string|nil)): table|nil 书城搜索（可选；有这个方法就是可搜索源，书城页按此列出）
+---@field searchAsync fun(self: BookSource, keyword: string, cb: fun(res: { data: Book[] }|nil, err: string|nil), opts: BookSourceSearchOptions|nil): table|nil 书城搜索（可选；有这个方法就是可搜索源，书城页按此列出）。opts 是 searchOptions 里用户选的值，键为选项 id
+---@field searchOptions? fun(self: BookSource): BookSearchOption[]|nil 搜索附加选项（可选）：每项一个单选行，画在书城搜索框上方。不实现 = 没有可选的东西
+---@field searchCacheStamp? fun(self: BookSource): string|nil 影响搜索结果的**源内部状态**（如「用哪个后端搜」）。搜索结果缓存会带上它：换了它就该是新结果，不能命中上一次的缓存
 ---@field browseAsync fun(self: BookSource, opts: { node?: string, limit?: integer }, cb: fun(res: { data: Book[], groups: StoreChipGroup[] }|nil, err: string|nil)): table|nil 书城浏览（可选；无搜索词时书城页按 groups 画 chip 行、按 data 画书。node 是 chip 的 id，缺省由源选默认；源每次返回完整 groups 并标出 active，书城页不认识榜单 / 分类）
 ---@field getDetailAsync fun(self: BookSource, identity: BookIdentity, cb: fun(data: Book|nil, err: string|nil)): table|nil 书籍详情
 ---@field openBookAsync fun(self: BookSource, identity: BookIdentity, opts: table|nil, cb: fun(path: string|nil, err: string|nil, meta: { handled?: boolean, cancelled?: boolean, silent?: boolean }|nil)): table|nil 根据书籍身份解析、落盘并登记物理文档；按章源通过 opts.chapter_idx 指定章节；取消后不回调；源已自行展示（如在线漫画查看器）时回调 `nil, nil, { handled = true }`，桌面不开阅读器也不提示；用户在源自己的进度窗取消时回调 `nil, nil, { cancelled = true }`，桌面静默；源已就这个错误弹过自己的确认框（原因写进了框里）时回调 `nil, err, { silent = true }`，桌面只记日志、不再弹 Toast

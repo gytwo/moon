@@ -1125,7 +1125,7 @@ end
 --- 构建书城页（网格 + 上级/搜索 + 总数）；清空搜索框再搜即退出搜索。
 ---@param ctx table 构建上下文，提供尺寸、数据源和桌面宿主
 ---@param state table 当前页面的数据和分页状态
----@param opts table groups = { { chips, active }... } 工具条下的 chip 行（点选回调 on_chip(id)）；on_open 接管点击；on_back 出现「上级」；on_search；provider={text,on_pick(anchor)} 工具条左侧的切换按钮；show_status=false 不画角标
+---@param opts table groups = { { chips, active }... } 工具条下的 chip 行（点选回调 on_chip(id)）；on_open 接管点击；on_back 出现「上级」；on_search；provider={text,on_pick(anchor)} 工具条左侧的切换按钮；backend={text,on_pick(anchor)} 搜索后端切换按钮（同样在左侧）；show_status=false 不画角标
 ---@return table
 function Library:build(ctx, state, opts)
     local t = Theme.current()
@@ -1141,6 +1141,16 @@ function Library:build(ctx, state, opts)
         pick = Button:new{
             text = opts.provider.text, icon = "arrow_drop_down", trailing = true, size = "small",
             callback = function() opts.provider.on_pick(pick.dimen) end,
+        }
+        left[#left + 1] = pick
+    end
+    -- 搜索/取数用哪个后端（书山 / 大灰狼）：档位少，一个按钮足够，
+    -- 选完由调用方重建页面刷新文案，和上面的来源按钮同一个路子。
+    if opts.backend then
+        local pick
+        pick = Button:new{
+            text = opts.backend.text, icon = "arrow_drop_down", trailing = true, size = "small",
+            callback = function() opts.backend.on_pick(pick.dimen) end,
         }
         left[#left + 1] = pick
     end
