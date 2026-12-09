@@ -63,10 +63,26 @@ function P.sanitizeSourceId(id)
     return (id:gsub("[^%w%._%-]", "_"))
 end
 
+--- $DATA 的绝对路径，固定不以 "." 开头。
+---
+--- Kindle 上 DataStorage:getDataDir() 可能返回 "."（没设 KO_HOME 时就是这么走的，
+--- 例如通过 KPM 启动）。这时 .moon 会变成 "./.moon/…"，而 KOReader 的 docsettings
+--- 用 DOCSETTINGS_DIR（".".."/docsettings"）直接前缀拼文档路径 —— "." 开头的路径撞上去
+--- 就成了 "./docsettings./.moon/…"，那个点被当成 docsettings 文件夹名的一部分，
+--- sidecar 就落到了 docsettings. 里而不是 docsettings/ 下。
+--- getFullDataDir() 是 KOReader 自己干这件事的接口：getDataDir() 是 "." 时换成
+--- lfs.currentdir()，其余情况原样返回。交给它，开书用的章节路径就永远是绝对的。
+---@return string
+local function fullDataDir()
+    local ok, dir = pcall(function() return DataStorage:getFullDataDir() end)
+    if ok and type(dir) == "string" and dir ~= "" then return dir end
+    return tostring(DataStorage:getDataDir() or ".")
+end
+
 --- $DATA/.moon
 ---@return string
 function P.root()
-    return DataStorage:getDataDir() .. "/.moon"
+    return fullDataDir() .. "/.moon"
 end
 
 --- 给用户看的路径：相对 KOReader 数据目录，固定以 `koreader/` 开头。

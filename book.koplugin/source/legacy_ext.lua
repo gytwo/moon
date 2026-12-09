@@ -84,8 +84,39 @@ local function migrateSettings(old, new)
     end
 end
 
+--- 把库里 "." 开头的绝对路径换成真正的位置。
+---
+--- 早先 Paths.root() 是 DataStorage:getDataDir() .. "/.moon"，而 Kindle 上通过 KPM 启动
+--- 的 KOReader 没设 KO_HOME，getDataDir() 返回 "."，于是书和章节的缓存路径都成了
+--- "./.moon/cache/…"。这类清单路径跟 KOReader 的 docsettings 前缀拼在一起会变成
+--- "./docsettings./.moon/…"，sidecar 落到 docsettings. 里而不是 docsettings/ 下。
+--- root 已经改成走 getFullDataDir()，这里把已有记录一起对齐，否则旧书会被当成没缓存。
+--- 文件本身没动，只改记录。做完记 prefix_done，之后不再扫表。
+local function migrateDotPrefix()
+    local source = Settings.get("source")
+    if source.prefix_done then return end
+    local root = Paths.root()
+    -- 只处理 libs 认得的相对写法；绝对路径（/…）本来就没问题。
+    local new = root:gsub("^%./+", "")
+    if new == root then
+        -- root 仍是相对路径（getFullDataDir 也拿不到绝对路径）：留到下次再试。
+        return
+    end
+    local fixed = 0
+    for _idx, name in ipairs({ "books", "chapters" }) do
+        DB.exec("UPDATE " .. name .. " SET path='" .. new:gsub("'", "''") .. "' || substr(path, ?) "
+            .. "WHERE path LIKE './.moon/%';", #("./.moon") + 1)
+        fixed = fixed + 1
+    end
+    logger.info("book.legacy_ext dot-prefix migrated", tostring(fixed), "tables ->", new)
+    source.prefix_done = true
+    Settings.save("source")
+end
+
 --- 启动时调一次（重复调用只在第一次做事）。
 function LegacyExt.run()
+    -- 先对齐缓存路径前缀：跟源改名无关（自己的开关），早退也不影响它。
+    migrateDotPrefix()
     local source = Settings.get("source")
     if source.legacy_ext_done then return end
     local tables = sourceTables()
