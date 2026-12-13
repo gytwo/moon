@@ -24,6 +24,10 @@ local Subscribe = {}
 
 --- 网页 / 订阅源超过这么大不解析：Readability 要建整棵树，3MB 页面去掉脚本后树也就几 MB，再大不碰。
 local MAX_PAGE = 3 * 1024 * 1024
+--- 订阅源（RSS / Atom）单独放宽：Parse.feed 只是按标签切字符串，不建 DOM 树，MAX_PAGE 的
+--- 理由（Readability 建整棵树）在这里不成立。统计局那类源把每条的 description 都塞满全文，
+--- 500 条能到好几 MB，按 3MB 卡死就整个订阅用不了。
+local MAX_FEED = 12 * 1024 * 1024
 --- 单张图片上限：整张先攒在内存里，RSS 一张几十 MB 的原图会把 Kindle 拖进 OOM；超过就断流当没图。
 local MAX_IMAGE = 5 * 1024 * 1024
 --- 主线程 Parse.article 只看页面前这么多：它整串跑十来次 `<tag.-</tag>` gsub，标签不闭合时近 O(n²)。
@@ -123,17 +127,19 @@ end
 
 local ACCEPT = "application/rss+xml,application/atom+xml,application/xml,text/html,*/*"
 
---- 流式 GET：边收边数，超过 MAX_PAGE 立刻断开（不先整页下完再判断）。
+--- 流式 GET：边收边数，超过上限立刻断开（不先整页下完再判断）。
 --- opts.public：只许公网地址（每一跳都查）。
+--- opts.max_bytes：这一路的最大字节数，缺省 MAX_PAGE。订阅源自己传 MAX_FEED。
 ---@param url string
 ---@param cb fun(body: string|nil, err: any, kind: "image"|nil)
----@param opts { public: boolean|nil, hops: integer|nil }|nil
+---@param opts { public: boolean|nil, hops: integer|nil, max_bytes: integer|nil }|nil
 ---@return table|nil
 local function get(url, cb, opts)
     -- 跳转自己跟：turbo 只认 301/302，且把相对 Location（如 ghfast.top 回的 `/https://github.com/...`）
     -- 当成完整地址解析失败；GitHub release 的 latest 下载、各类镜像都是相对跳转。
     opts = opts or {}
     local hops = opts.hops or 0
+    local max_bytes = opts.max_bytes or MAX_PAGE
     if opts.public and (Subscribe.privateHost(url) or resolvePrivate(url)) then
         cb(nil, _("不允许访问局域网或本机地址"))
         return nil
@@ -154,12 +160,12 @@ local function get(url, cb, opts)
         on_headers = function(code, headers)
             res.code, res.headers = tonumber(code), headers
             local len = tonumber((Request.header(res, "Content-Length")))
-            if len and len > MAX_PAGE and res.code and res.code < 300 then abort() end
+            if len and len > max_bytes and res.code and res.code < 300 then abort() end
         end,
         on_data = function(chunk)
             if too_big then return end
             size = size + #chunk
-            if size > MAX_PAGE then return abort() end
+            if size > max_bytes then return abort() end
             chunks[#chunks + 1] = chunk
         end,
         on_done = function(err)
@@ -169,7 +175,8 @@ local function get(url, cb, opts)
             if code and code >= 300 and code < 400 and code ~= 304 then
                 local loc = Request.header(res, "Location")
                 if not loc or loc == "" or hops >= 5 then return cb(nil, err or _("跳转次数过多")) end
-                local sub = get(Text.absoluteUrl(url, Text.trim(loc)), cb, { public = opts.public, hops = hops + 1 })
+                local sub = get(Text.absoluteUrl(url, Text.trim(loc)), cb,
+                    { public = opts.public, hops = hops + 1, max_bytes = max_bytes })
                 inner = sub
                 return
             end
@@ -253,6 +260,23 @@ end
 --- 网页正文：相对图片地址补全，再按需落地。
 local function finishPage(html, link, images_dir, cb)
     html = Parse.cfEmail(html)
+    -- 有些订阅源（统计局那类政府站）把正文当纯文本塞进 content / description：没有 <p>，
+    -- 段落只用排版记号分隔 —— 有的是换行，有的是「　　」（两个全角空格，中文首行缩进）。
+    -- HTML 里两种都不生效，整篇会挤成一坨。只在「一个块级标签都没有」时才转，正常摘要不受影响。
+    if not html:find("<p[%s>]") and not html:find("<div[%s>]") and not html:find("<br") then
+        local indent = "\u{3000}\u{3000}"
+        if html:find(indent, 1, true) then
+            -- 先换成占位标记再切段：直接 gsub 成 "</p><p>" 会把首尾的空段落留下。
+            local mark = "\1AVSEP\1"
+            html = html:gsub(indent, mark)
+            html = html:gsub("^%s*" .. mark, "")
+            html = html:gsub(mark, "</p><p>")
+            html = "<p>" .. html .. "</p>"
+        end
+        if html:find("\n", 1, true) then
+            html = html:gsub("\r\n", "\n"):gsub("\n%s*\n", "\n"):gsub("\n", "<br/>")
+        end
+    end
     html = html:gsub('(<img src=")([^"]+)', function(prefix, src)
         return prefix .. (Text.absoluteUrl(link, Text.xmlDecode(src)) or src)
     end)
@@ -325,7 +349,7 @@ Subscribe.providers = {
                     return
                 end
                 cb(parsed.items, nil, nil, parsed.title)
-            end, { public = feed.public })
+            end, { public = feed.public, max_bytes = MAX_FEED })
         end,
         content = function(feed, item, images_dir, cb)
             -- 自带全文直接用；只有摘要（或很短）就抓原文跑 Readability，抓不到再用摘要。
