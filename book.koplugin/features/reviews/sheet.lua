@@ -323,13 +323,20 @@ function Sheet:card(i, avail)
 end
 
 --- 评论配图缩略图一行（固定方块，保证分页高度可算）；至多 MAX_THUMBS 张，多出的在末尾标张数。
+--- 尺寸按「这一行实际放几张」分宽度，再与「正文区高度 1/3」取小：图是评论的正文内容之一，
+--- 正文字号的两三倍才看得清，所以高度上限不再按 1/5 压；只有一张图时几乎占满整行。
 ---@param images { url: string, headers?: table<string, string> }[]
 ---@return table|nil
 function Sheet:thumbs(images)
     if #images == 0 then return nil end
     local t = self.theme
     local gap = Theme.px(t.space.sm)
-    local size = math.min(math.floor((self.inner_w - gap * (MAX_THUMBS - 1)) / MAX_THUMBS), math.floor(self.body_h / 5))
+    local shown = math.min(#images, MAX_THUMBS)
+    -- 超过 MAX_THUMBS 时行尾还要放一个「共 N 张」，宽度里先把它让出来。
+    local reserve = #images > MAX_THUMBS and Text.line("caption", T(_("共 %1 张"), #images),
+        { color = t.color.faint }):getSize().w + gap or 0
+    local size = math.min(math.floor((self.inner_w - gap * (shown - 1) - reserve) / shown),
+        math.floor(self.body_h / 3))
     local row = HorizontalGroup:new{ align = "center" }
     for n = 1, math.min(#images, MAX_THUMBS) do
         if n > 1 then row[#row + 1] = HorizontalSpan:new{ width = gap } end
@@ -502,12 +509,15 @@ function Sheet:refresh()
 end
 
 --- 拉下一批并追加；在线取最新、离线读缓存，没缓存又没网时源立即回错。
+--- 只在出问题时写日志：正常拉取一次也不写，否则每点一处就是一串。
 function Sheet:load()
     if self.closed or self.job or not self.more then return end
+    local logger = require("utils.log")
     local gen = self.generation
     local Toast = require("ui.themes.widgets.toast")
     local source = self.identity.source --[[@as ParagraphReviewSource]]
     if self.reply_page and not source.paragraphReviewRepliesAsync then
+        logger.warn("book.reviews sheet no replies method", tostring(self.identity.source_id))
         if not self:alive(gen) then return end
         Toast:new{ text = _("无法获取回复"), timeout = 2 }:show()
         self.turn_after_load = false
@@ -515,27 +525,46 @@ function Sheet:load()
         return
     end
     local fetch = self.reply_page and source.paragraphReviewRepliesAsync or source.paragraphReviewPageAsync
+    -- 源没有这个方法：以前这里会直接对 nil 调 pcall，报「attempt to call a nil value」，
+    -- 那时这一步还没进 pcall，异常一路炸出去，面板就停在「正在加载」。
+    if type(fetch) ~= "function" then
+        logger.warn("book.reviews sheet no method", tostring(self.identity.source_id),
+            "replies", tostring(self.reply_page == true))
+        Toast:new{ text = self.reply_page and _("无法获取回复") or _("无法获取评论"), timeout = 2 }:show()
+        self.turn_after_load = false
+        if not self.loaded then self:close() end
+        return
+    end
     local done = false
-    local job = fetch(source, self.identity, self.spot.range, self.max_idx, function(page, err)
+    --- 源的实现报错时当请求失败收尾：回调等不到的话，面板会一直停在「正在加载评论…」。
+    ---@param err string|nil
+    local function failed(err)
         done = true
+        logger.warn("book.reviews sheet load failed", tostring(self.identity.source_id),
+            "range", tostring(self.spot and self.spot.range), "err", tostring(err))
         if not self:alive(gen) then return end
         self.job = nil
-        if not page then
-            Toast:new{ text = err or (self.reply_page and _("无法获取回复") or _("无法获取评论")), timeout = 2 }:show()
-            self.turn_after_load = false
-            if not self.loaded then self:close() end
-            return
-        end
-        local total = page.total or self.total or self.spot.total
-        if not self.loaded then self.spot.total = total end
-        for _idx, item in ipairs(page.items) do self.items[#self.items + 1] = item end
-        self.loaded, self.total, self.max_idx = true, total, page.max_idx
-        self.more = page.more
-        self:paginate()
-        if self.turn_after_load and self.page < #self.pages then self.page = self.page + 1 end
+        Toast:new{ text = err or (self.reply_page and _("无法获取回复") or _("无法获取评论")), timeout = 2 }:show()
         self.turn_after_load = false
-        self:refresh()
-    end)
+        if not self.loaded then self:close() end
+    end
+    local ok, job = pcall(fetch, source, self.identity, self.spot.range, self.max_idx,
+        function(page, err)
+            done = true
+            if not self:alive(gen) then return end
+            self.job = nil
+            if not page then return failed(err) end
+            local total = page.total or self.total or self.spot.total
+            if not self.loaded then self.spot.total = total end
+            for _idx, item in ipairs(page.items) do self.items[#self.items + 1] = item end
+            self.loaded, self.total, self.max_idx = true, total, page.max_idx
+            self.more = page.more
+            self:paginate()
+            if self.turn_after_load and self.page < #self.pages then self.page = self.page + 1 end
+            self.turn_after_load = false
+            self:refresh()
+        end)
+    if not ok then return failed(tostring(job)) end
     if not self:alive(gen) then
         if job then job.cancel() end
         return
