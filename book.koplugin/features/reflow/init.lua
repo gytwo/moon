@@ -277,20 +277,6 @@ local function anchorText(ui)
     return table.concat(chars)
 end
 
---- 目标文档就绪后按锚点文字落位；搜不到就保留按比例的落点。
----@param plugin BookPlugin
-function Reflow.onReaderReady(plugin)
-    local ui = plugin.ui
-    local anchor = ui.doc_settings:readSetting(ANCHOR_KEY)
-    if not anchor then return end
-    ui.doc_settings:delSetting(ANCHOR_KEY)
-    if not ui.rolling then return end
-    require("ui/uimanager"):nextTick(require("ui.guard").wrap("reflow anchor", function()
-        local xp = DerivedNote.locate(ui.document, anchor.text, anchor.fraction)
-        if xp then ui:handleEvent(require("ui/event"):new("GotoXPointer", xp)) end
-    end))
-end
-
 --- 把排版、落位写进目标文件的 sidecar 再换文档。两版 xpointer 不通用：清掉目标的 last_xpointer，
 --- 按全书比例落位（流式文档读 last_percent，固定版式读 last_page）；两边都是 CREngine 时再记一段
 --- 当前页开头的文字，打开后按文字精确落位。
@@ -298,31 +284,23 @@ end
 ---@param identity BookIdentity
 ---@param target string
 ---@param fraction number 当前全书进度 0..1
-local function switchTo(ui, identity, target, fraction)
-    local Toast = require("ui.themes.widgets.toast")
-    if not isFile(target) then
-        Toast:new{ text = _("文件不存在") }:show()
-        return
-    end
-    local settings = require("docsettings"):open(target)
-    -- 只有两边都是 CREngine 才搬排版：copt_ 键在 PDF 的 sidecar 里是 KOPT 的另一套含义。
-    local prefs = require("reader.prefs").capture(ui)
-    local provider = require("document/documentregistry"):getProvider(target)
-    if prefs and provider and provider.provider == "crengine" then
-        require("reader.prefs").write(settings, prefs)
-        local text = anchorText(ui)
-        settings:saveSetting(ANCHOR_KEY, text and { text = text, fraction = fraction } or nil)
-    end
-    settings:delSetting("last_xpointer")
-    settings:saveSetting("last_percent", fraction)
-    local pages = settings:readSetting("doc_pages")
-    if pages then
-        settings:saveSetting("last_page", math.max(1, math.floor(fraction * pages + 0.5)))
-    end
-    settings:flush()
-    local origin = DerivedNote.originOf(ui.document.file) or ui.document.file
-    DerivedNote.remember(ui, origin, target ~= origin and target or nil)
-    ui:switchDocument(target)
+local function switchTo(ui, target, fraction)
+    DerivedNote.switchTo(ui, target, function(ui, settings)
+        -- 只有两边都是 CREngine 才搬排版：copt_ 键在 PDF 的 sidecar 里是 KOPT 的另一套含义。
+        local prefs = require("reader.prefs").capture(ui)
+        local provider = require("document/documentregistry"):getProvider(target)
+        if prefs and provider and provider.provider == "crengine" then
+            require("reader.prefs").write(settings, prefs)
+            local text = anchorText(ui)
+            settings:saveSetting(ANCHOR_KEY, text and { text = text, fraction = fraction } or nil)
+        end
+        settings:delSetting("last_xpointer")
+        settings:saveSetting("last_percent", fraction)
+        local pages = settings:readSetting("doc_pages")
+        if pages then
+            settings:saveSetting("last_page", math.max(1, math.floor(fraction * pages + 0.5)))
+        end
+    end)
 end
 
 ---@param identity BookIdentity
@@ -370,7 +348,7 @@ local function start(ui, identity, wipe)
                     text = _("排版版已生成，现在打开？"),
                     ok_text = _("打开"),
                     ok_callback = function()
-                        switchTo(reader, identity, result.file, require("reader.session").current().fraction)
+                        switchTo(reader, result.file, require("reader.session").current().fraction)
                     end,
                 }:show()
             end,
@@ -406,7 +384,7 @@ function Reflow.show(ui)
     local dir = workDir(identity)
     local meta = readMeta(dir)
     if meta and ui.document.file == meta.file then
-        switchTo(ui, identity, meta.origin, fraction)
+        switchTo(ui, meta.origin, fraction)
         return
     end
     local running = require("workers.tasks").get(taskKey(identity))
@@ -421,9 +399,66 @@ function Reflow.show(ui)
         return
     end
     require("ui.themes.widgets.sheet"):new{ title = _("转为 EPUB"), items = {
-        { text = _("打开排版版"), callback = function() switchTo(ui, identity, meta.file, fraction) end },
+        { text = _("打开排版版"), callback = function() switchTo(ui, meta.file, fraction) end },
         { text = _("重新转换"), callback = function() start(ui, identity, true) end },
     } }:show()
+end
+
+--- 打开 TXT 且开关开启时，提示转为 EPUB（TXT 无法做排版调整）。
+--- 已有排版版则引导打开；否则走 show 生成。点「不再提示」关掉阅读设置里的开关。
+---@param ui table ReaderUI
+function Reflow.promptTxt(ui)
+    if not ui or not ui.document or ui.tearing_down then return end
+    local file = ui.document.file
+    if type(file) ~= "string" or not file:lower():match("%.txt$") then return end
+    if not require("utils.settings").get("features.reflow").txt_prompt then return end
+    if not Reflow.available(ui) then return end
+    local session = require("reader.session").current()
+    local identity = session.identity
+    local fraction = session.fraction
+    local meta = readMeta(workDir(identity))
+    local has_epub = meta and meta.origin == file and isFile(meta.file)
+    require("ui/uimanager"):nextTick(function()
+        local reader = require("apps/reader/readerui").instance
+        if not (reader and reader.document and reader.document.file == file) then return end
+        if not require("utils.settings").get("features.reflow").txt_prompt then return end
+        require("ui.themes.widgets.confirm"):new{
+            text = _("当前是 TXT 文件，无法进行排版调整（段落、行距、标题样式等）。建议转为 EPUB，原书保留不变。"),
+            ok_text = has_epub and _("打开 EPUB") or _("转为 EPUB"),
+            cancel_text = _("继续阅读"),
+            extra_text = _("不再提示"),
+            ok_callback = function()
+                if has_epub then
+                    switchTo(reader, meta.file, fraction)
+                else
+                    Reflow.show(reader)
+                end
+            end,
+            extra_callback = function()
+                local settings = require("utils.settings").get("features.reflow")
+                settings.txt_prompt = false
+                require("utils.settings").save("features.reflow")
+            end,
+        }:show()
+    end)
+end
+
+--- 目标文档就绪后按锚点文字落位；搜不到就保留按比例的落点。
+--- 读 TXT 时按设置提示转 EPUB。
+---@param plugin BookPlugin
+function Reflow.onReaderReady(plugin)
+    local ui = plugin.ui
+    local anchor = ui.doc_settings:readSetting(ANCHOR_KEY)
+    if anchor then
+        ui.doc_settings:delSetting(ANCHOR_KEY)
+        if ui.rolling then
+            require("ui/uimanager"):nextTick(require("ui.guard").wrap("reflow anchor", function()
+                local xp = DerivedNote.locate(ui.document, anchor.text, anchor.fraction)
+                if xp then ui:handleEvent(require("ui/event"):new("GotoXPointer", xp)) end
+            end))
+        end
+    end
+    Reflow.promptTxt(ui)
 end
 
 require("utils.extension").add("note.derived_dirs", DIR)

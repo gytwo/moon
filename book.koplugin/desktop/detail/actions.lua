@@ -312,6 +312,28 @@ function Detail:toggleRead()
     self:reload()
 end
 
+--- 置顶 / 取消置顶：本地先落地（本地优先）；书源实现了 shelfTopAsync 且在线时当场同步平台，平台失败回滚。
+function Detail:toggleTop()
+    local book = self.book
+    local is_top = tonumber(book.top) == 1
+    if not require("book.books_db").setTop(book.source_id, book.stable_id, not is_top) then
+        Toast:new{ text = _("更新置顶失败"), timeout = 2 }:show()
+        return
+    end
+    self:reload()
+    local source = bookOwnerSource(book, self.source)
+    -- 源没实现 shelfTopAsync 就只做本地置顶，不能因此报错或回滚。
+    if source and type(source.shelfTopAsync) == "function"
+        and source:configured() and require("ui/network/manager"):isConnected() then
+        source:shelfTopAsync(book, not is_top, function(ok, err)
+            if ok then return end
+            require("book.books_db").setTop(book.source_id, book.stable_id, is_top)
+            Toast:new{ text = err or _("置顶失败"), timeout = 2 }:show()
+            self:reload()
+        end)
+    end
+end
+
 --- 删除本书：先选软删除（清正文、进度划线可恢复）还是彻底删除。
 function Detail:deleteBook()
     Sheet:new{
@@ -415,9 +437,16 @@ function Detail:softDelete()
     }:show()
 end
 
---- 恢复软删除的书：重新出现在书架，文档需要时再下载。
+--- 恢复：软删除的书直接取消隐藏；书源墓碑（deleted=1）恢复在架，重新上架由源的同步推送收口。
 function Detail:restore()
-    if not require("book.books_db").setHidden(self.book.source_id, self.book.stable_id, false) then
+    local BookDB = require("book.books_db")
+    local ok
+    if tonumber(self.book.deleted) == 1 then
+        ok = BookDB.setLibraryMembership(self.book.source_id, self.book.stable_id, true)
+    else
+        ok = BookDB.setHidden(self.book.source_id, self.book.stable_id, false)
+    end
+    if not ok then
         Toast:new{ text = _("恢复失败"), timeout = 2 }:show()
         return
     end
@@ -485,13 +514,18 @@ function Detail.actionPlan(book, owner, target)
         tools[#tools + 1] = { id = "cl_download_meta", icon = "cloud_download", text = _("CL_下载元数据") }
         tools[#tools + 1] = { id = "cl_upload_book", icon = "cloud_upload", text = _("CL_上传书籍") }
     end
+    -- 置顶是本地态（books.top，图书馆排序永远置顶优先），身份完整就给，不依赖书源是否能同步平台。
+    if book.source_id and book.stable_id then
+        tools[#tools + 1] = { id = "top", icon = "push_pin",
+            text = tonumber(book.top) == 1 and _("取消置顶") or _("置顶") }
+    end
     if book.source_id and book.stable_id then
         if tonumber(book.read_state) == 1 then
             tools[#tools + 1] = { id = "unread", icon = "undo", text = _("未读") }
         else
             tools[#tools + 1] = { id = "read", icon = "done_all", text = _("已读") }
         end
-        if tonumber(book.hidden) == 1 then
+        if tonumber(book.hidden) == 1 or tonumber(book.deleted) == 1 then
             tools[#tools + 1] = { id = "restore", icon = "restore_from_trash", text = _("恢复") }
         end
         tools[#tools + 1] = { id = "delete", icon = "delete", text = _("删除") }

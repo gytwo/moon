@@ -161,9 +161,9 @@ do
     local attr_calls = 0
     os.remove = function() return nil, "eperm" end
     -- verify 用第一次真实 attributes；remove 后再查时假装文件已「看不见」
-    lfs.symlinkattributes = function(path)
+    lfs.symlinkattributes = function(path, name)
         attr_calls = attr_calls + 1
-        if attr_calls == 1 then return real_attrs(path) end
+        if attr_calls == 1 then return real_attrs(path, name) end
         return nil
     end
     local ok, err = Dumps.remove(item)
@@ -180,6 +180,90 @@ Assert.eq(lfs.attributes(nested .. "/Indexer_Dump_111.txt", "mode"), "file")
 -- 删剩的仍能再扫出来。
 Assert.is_true(Dumps.scan({ root }).count >= 1)
 
+-- 自动清理：已知命名的 cvm 转储（.core / _crash*.tgz / _crash*.txt，不必是完整 .core 名），扫用户存储根与 documents 两个顶层；
+-- 目录、符号链接、非 cvm 文件都不动；autoCleanAsync 直接删、报个数与体积。
+local aroot = os.tmpname()
+os.remove(aroot)
+Assert.is_true(lfs.mkdir(aroot) == true)
+local adocs = aroot .. "/documents"
+Assert.is_true(lfs.mkdir(adocs) == true)
+writefile(aroot .. "/cvm_auto_1_038-juno_x-wario-1_crash.tgz", "crash tgz")
+writefile(aroot .. "/cvm_auto_2_038-juno_x-wario-1_crash.txt", "crash text body")
+writefile(adocs .. "/cvm_auto_3_038-juno_x-wario-1_crash.tgz", "documents crash tgz")
+writefile(adocs .. "/Indexer_Dump_444.txt", "indexer under documents is not auto-cleaned")
+writefile(aroot .. "/plain.txt", "ordinary")
+Assert.is_true(lfs.mkdir(aroot .. "/cvm_auto_dir.core") == true)
+os.execute(string.format("ln -s %q %q", aroot .. "/plain.txt", aroot .. "/cvm_auto_lnk.core"))
+
+Dumps._roots = { aroot, adocs }
+local auto = Dumps.autoScan()
+Assert.eq(auto.count, 4, "cvm_ 目录也进自动清理")
+local auto_names = {}
+for _idx, item in ipairs(auto.items) do auto_names[item.name] = item end
+Assert.not_nil(auto_names["cvm_auto_1_038-juno_x-wario-1_crash.tgz"])
+Assert.not_nil(auto_names["cvm_auto_2_038-juno_x-wario-1_crash.txt"])
+Assert.not_nil(auto_names["cvm_auto_3_038-juno_x-wario-1_crash.tgz"])
+Assert.not_nil(auto_names["cvm_auto_dir.core"])
+Assert.eq(auto.total, 9 + 15 + 19)
+
+local cres
+Dumps.autoCleanAsync(function(result) cres = result end)
+Assert.not_nil(cres)
+Assert.eq(cres.removed, 4)
+Assert.eq(cres.bytes, 9 + 15 + 19)
+Assert.is_nil(lfs.attributes(aroot .. "/cvm_auto_1_038-juno_x-wario-1_crash.tgz", "mode"))
+Assert.is_nil(lfs.attributes(adocs .. "/cvm_auto_3_038-juno_x-wario-1_crash.tgz", "mode"))
+-- 不在范围内的原样保留
+Assert.eq(lfs.attributes(aroot .. "/plain.txt", "mode"), "file")
+Assert.eq(lfs.attributes(adocs .. "/Indexer_Dump_444.txt", "mode"), "file")
+Assert.eq(lfs.attributes(aroot .. "/cvm_auto_dir.core", "mode"), nil, "cvm_ 目录连内容一起删")
+Assert.eq(lfs.symlinkattributes(aroot .. "/cvm_auto_lnk.core", "mode"), "link")
+
+-- 夹杂的用户自建 cvm_ 名字：不是已知转储命名，自动清理不能碰（含整目录删除）。
+Assert.is_true(Dumps.isCvmName("cvm_10145_038-juno_120202_bourbon_wario-379151.core"))
+Assert.is_true(Dumps.isCvmName("cvm_1438_038-juno_x-wario-1_crash_2026.tgz"))
+Assert.is_true(Dumps.isCvmName("cvm_1438_038-juno_x-wario-1_crash.txt"))
+Assert.is_true(Dumps.isCvmName("cvm_1438_038-juno_x-wario-1.sdr"))
+Assert.is_false(Dumps.isCvmName("cvm_backup"))
+Assert.is_false(Dumps.isCvmName("cvm_notes.txt"))
+Assert.is_false(Dumps.isCvmName("cvm_photos.tgz"))
+Assert.is_false(Dumps.isCvmName("cvm_"))
+Assert.is_false(Dumps.isCvmName("notes.core"))
+writefile(aroot .. "/cvm_10145_038-juno_120202_bourbon_wario-379151.core", "real core")
+writefile(adocs .. "/cvm_2000_038-juno_x-wario-1_crash_Dec.tgz", "real sidecar")
+writefile(aroot .. "/cvm_notes.txt", "user notes")
+writefile(aroot .. "/cvm_backup", "user backup")
+writefile(adocs .. "/cvm_export.tgz", "user archive")
+Assert.is_true(lfs.mkdir(aroot .. "/cvm_mine") == true)
+writefile(aroot .. "/cvm_mine/keep.txt", "user dir content")
+Assert.is_true(lfs.mkdir(adocs .. "/cvm_photos") == true)
+Assert.is_true(lfs.mkdir(adocs .. "/cvm_3000_038-juno_x-wario-1.sdr") == true)
+Dumps._roots = { aroot, adocs }
+local mixed = Dumps.autoScan()
+local mixed_names = {}
+for _idx, item in ipairs(mixed.items) do mixed_names[item.name] = true end
+Assert.eq(mixed.count, 3, "夹杂目录名不进自动清理")
+Assert.is_true(mixed_names["cvm_10145_038-juno_120202_bourbon_wario-379151.core"])
+Assert.is_true(mixed_names["cvm_2000_038-juno_x-wario-1_crash_Dec.tgz"])
+Assert.is_true(mixed_names["cvm_3000_038-juno_x-wario-1.sdr"], ".sdr 边车目录仍清理")
+local mres
+Dumps.autoCleanAsync(function(result) mres = result end)
+Assert.eq(mres.removed, 3)
+Assert.is_nil(lfs.attributes(aroot .. "/cvm_10145_038-juno_120202_bourbon_wario-379151.core", "mode"))
+Assert.is_nil(lfs.attributes(adocs .. "/cvm_2000_038-juno_x-wario-1_crash_Dec.tgz", "mode"))
+Assert.is_nil(lfs.attributes(adocs .. "/cvm_3000_038-juno_x-wario-1.sdr", "mode"))
+Assert.eq(lfs.attributes(aroot .. "/cvm_notes.txt", "mode"), "file", "用户自建 cvm_ 文本保留")
+Assert.eq(lfs.attributes(aroot .. "/cvm_backup", "mode"), "file")
+Assert.eq(lfs.attributes(adocs .. "/cvm_export.tgz", "mode"), "file")
+Assert.eq(lfs.attributes(aroot .. "/cvm_mine/keep.txt", "mode"), "file", "用户自建 cvm_ 目录连内容保留")
+Assert.eq(lfs.attributes(adocs .. "/cvm_photos", "mode"), "directory")
+
+-- 手工列表的范围不受影响：documents 里的 Indexer 与 cvm_auto_*.tgz/.txt 都不进手工列表。
+Dumps._roots = { root }
+local manual = Dumps.scan()
+Assert.eq(manual.count, 1)
+Assert.eq(manual.items[1].name, "cvm_10145_038-juno_120202_bourbon_wario-379151.core")
+
 -- 清理夹具目录（不是用户设备）。
 local function rm_tree(dir)
     for name in lfs.dir(dir) do
@@ -193,6 +277,7 @@ local function rm_tree(dir)
 end
 rm_tree(root)
 rm_tree(outside)
+rm_tree(aroot)
 Dumps._roots = nil
 
 return true

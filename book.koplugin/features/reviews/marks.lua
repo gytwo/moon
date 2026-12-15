@@ -22,6 +22,20 @@ local T = require("ffi/util").template
 
 local RETRY = 60
 
+--- 段评 / 想法条目（平台返回的形态，由源映射）。liked 是本地点赞标记，不落盘。
+---@class ParagraphReview
+---@field id string|nil 评论 id（点赞 / 回复要用）
+---@field author string|nil
+---@field content string|nil
+---@field time integer|string|nil
+---@field likes number|nil
+---@field liked boolean|nil
+---@field grade number|nil
+---@field reply_to string|nil
+---@field replies number|nil 回复条数
+---@field images string[]|nil
+---@field inline_images table|nil
+
 --- 提供段评的源（书源实现）。
 ---@class ParagraphReviewSource : BookSource
 ---@field id string
@@ -36,6 +50,7 @@ local RETRY = 60
 ---@field locateHotspots fun(self: ParagraphReviewSource, hotspots: ParagraphReviewHotspot[], html: string): ParagraphReviewSpot[]
 ---@field paragraphReviewPageAsync fun(self: ParagraphReviewSource, identity: BookIdentity, range: string, max_idx: integer|string, cb: fun(page: ParagraphReviewPage|nil, err: string|nil)): { cancel: fun() }
 ---@field paragraphReviewRepliesAsync (fun(self: ParagraphReviewSource, identity: BookIdentity, review_id: string, max_idx: integer|string, cb: fun(page: ParagraphReviewPage|nil, err: string|nil)): { cancel: fun() })|nil
+---@field reviewLikeAsync (fun(self: ParagraphReviewSource, review_id: string, is_unlike: boolean, cb: fun(ok: boolean, err: string|nil)): { cancel: fun() })|nil 点赞 / 取消点赞想法（实现了才同步平台）
 
 ---@class ReviewTarget
 ---@field key string
@@ -497,7 +512,7 @@ function ReviewMarks:marks()
     return self.current
 end
 
---- 挂到阅读页标记层（priority 20：X-Ray 实体之后占位）。
+--- 挂到阅读页标记层（priority 20；占位实际按标记宽度降序，长句段评天然先于单词实体）。
 ---@param ui table ReaderUI
 function ReviewMarks.install(ui)
     if ui._book_reviews_marks then return end

@@ -30,6 +30,8 @@ package.preload["utils.text"] = function()
 end
 package.preload["features.xray.kinds"] = function() return { label = function() return "人物" end } end
 local cleared_removed, reset_result = {}, true
+local done_chapters = {}
+local marked_chapters = {}
 package.preload["features.xray.db"] = function()
     return {
         clearRemoved = function(source_id, stable_id)
@@ -39,6 +41,12 @@ package.preload["features.xray.db"] = function()
         reset = function(source_id, stable_id)
             cleared_removed[#cleared_removed + 1] = "reset\0" .. source_id .. "\0" .. stable_id
             return reset_result
+        end,
+        chapterDone = function(_source_id, _stable_id, idx)
+            return done_chapters[idx] == true
+        end,
+        markChapter = function(_source_id, _stable_id, idx)
+            marked_chapters[#marked_chapters + 1] = idx
         end,
         list = function() return {} end,
     }
@@ -75,8 +83,12 @@ package.preload["ui/network/manager"] = function()
 end
 
 local identity = { source_id = "moon", stable_id = "book-1" }
+local current_chapter_idx = 1
 package.preload["reader.session"] = function()
-    return { current = function() return { identity = identity } end }
+    return {
+        current = function() return { identity = identity, page = 1 } end,
+        chapterIndex = function() return current_chapter_idx end,
+    }
 end
 
 local captured
@@ -87,8 +99,14 @@ end
 local local_entities = {}
 local looked_up
 local scan_progress
+local fetch_texts, fetch_cbs = {}, {}
 package.preload["features.xray.fetch"] = function()
     return {
+        chapter = function(_identity, text, cb)
+            fetch_texts[#fetch_texts + 1] = text
+            fetch_cbs[#fetch_cbs + 1] = cb
+            return { cancel = function() end }
+        end,
         comprehensive = function(ui, current, cb)
             captured = { ui = ui, identity = current, cb = cb }
             return { cancel = function() captured.cancelled = true end }
@@ -131,8 +149,12 @@ package.preload["features.reflow.extract"] = function()
     return { run = function(_ui, cb) extract_cb = cb; return { cancel = function() end } end }
 end
 local running_task
+local enqueued = {}
 package.preload["workers.tasks"] = function()
-    return { get = function() return running_task end }
+    return {
+        get = function() return running_task end,
+        enqueue = function(spec) enqueued[#enqueued + 1] = spec; return spec end,
+    }
 end
 ---@type { items: { text: string, callback: fun() }[] }|nil
 local sheet
@@ -248,6 +270,104 @@ Assert.is_false(require("features.xray.ui").prefetch(ui, false))
 configured, running_task = true, { key = "x" }
 Assert.is_false(require("features.xray.ui").prefetch(ui, false))
 running_task = nil
+
+-- 自动预取：同步阶段只查目录判重（毫秒级），当场入队；取字推迟到任务里时间片分批跑。
+local range_calls, async_calls = 0, 0
+package.preload["reader.context"] = function()
+    return {
+        chapterRange = function(_ui, _page, _offset)
+            range_calls = range_calls + 1
+            return 1, 41
+        end,
+        chapterTextAsync = function(_ui, start_page, _end_page, cb)
+            async_calls = async_calls + 1
+            cb("第" .. tostring(start_page) .. "章正文")
+            return { cancel = function() end }
+        end,
+    }
+end
+local Stubs = require("support.stubs")
+Stubs.reset()
+local reader_ui = { document = {} }
+Assert.is_true(require("features.xray.ui").prefetch(reader_ui, false))
+Assert.eq(range_calls, 1, "翻页钩子同步阶段只查目录判重")
+Assert.eq(async_calls, 0, "入队前不取字")
+Assert.len(enqueued, 1)
+Assert.eq(enqueued[1].key, "xray\0moon\0book-1")
+Assert.is_true(enqueued[1].restartable)
+
+-- 章任务：取字交给 AI，AI 成功后记该章、刷标记；全部章都完成才 ok。
+local job_done
+local job_handle = enqueued[1].run(function() end, function(r) job_done = r end)
+Assert.eq(async_calls, 1, "任务里才开始取字")
+Assert.eq(fetch_texts[1], "第1章正文")
+Assert.len(marked_chapters, 0, "AI 未返回不记章")
+Assert.is_nil(job_done)
+fetch_cbs[1]({ characters = {}, locations = {}, terms = {} })
+Assert.eq(marked_chapters[#marked_chapters], 1)
+Assert.is_true(job_done.ok)
+job_handle.cancel()
+
+-- 识别本章（前台任务）：强跑本章，弹窗任务取字交 AI；同一本书有任务时只跟随。
+started = nil
+require("features.xray.ui").chapter(reader_ui, identity)
+---@cast started +BookTask
+Assert.eq(started.kind, "ai")
+Assert.eq(cleared_removed[#cleared_removed], "moon\0book-1", "识别本章前清墓碑")
+local ch_done
+local ch_handle = started.run(function() end, function(r) ch_done = r end)
+Assert.eq(fetch_texts[#fetch_texts], "第1章正文")
+fetch_cbs[#fetch_cbs]({})
+Assert.is_true(ch_done.ok)
+ch_handle.cancel()
+
+-- 扫描版整本无文字层：任务按失败收尾，文案与原来「取不到本章正文」一致。
+local empty_ctx
+package.loaded["reader.context"] = nil
+package.preload["reader.context"] = function()
+    return {
+        chapterRange = function() return 1, 209 end,
+        chapterTextAsync = function(_ui, _start, _end, cb)
+            empty_ctx = cb
+            return { cancel = function() end }
+        end,
+    }
+end
+started = nil
+require("features.xray.ui").chapter(reader_ui, identity)
+---@cast started +BookTask
+local empty_done
+started.run(function() end, function(r) empty_done = r end)
+empty_ctx(nil)
+Assert.is_false(empty_done.ok)
+Assert.eq(empty_done.err, "取不到本章正文")
+
+-- 换书保护：任务排队 / 断网回 waiting 期间用户已换书（ReaderUI 复用实例，document 被换掉），
+-- 继续跑会拿旧书页码抽新书的正文并按旧身份落库——必须当场止住，且不重试（重开书会重新入队）。
+started = nil
+local stale_ui = { document = {} }
+require("features.xray.ui").chapter(stale_ui, identity)
+---@cast started +BookTask
+stale_ui.document = {}
+local stale_done
+started.run(function() end, function(r) stale_done = r end)
+Assert.is_false(stale_done.ok)
+Assert.is_true(stale_done.stale)
+Assert.eq(stale_done.err, "书籍已关闭或更换")
+Assert.is_false(started.retryable(stale_done), "换书不重试")
+
+-- 显式刷新同款保护：document 换了就不再发起 comprehensive。
+local captured_before = captured
+started = nil
+local ref_ui = { document = {} }
+require("features.xray.ui").refresh(ref_ui, identity)
+---@cast started +BookTask
+ref_ui.document = {}
+local ref_done
+started.run(function() end, function(r) ref_done = r end)
+Assert.is_false(ref_done.ok)
+Assert.is_true(ref_done.stale)
+Assert.eq(captured, captured_before, "换了书不再发起 comprehensive")
 
 -- 主菜单中可打开重置项；确认时检查运行任务，成功后清数据并刷新标记。
 local XrayUI = require("features.xray.ui")

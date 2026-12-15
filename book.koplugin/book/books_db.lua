@@ -88,6 +88,7 @@ books 表：身份 + 书架成员（软删）+ 展示元数据 + 目录/排版�
 ---@field chapter table|nil 当前章元数据（阅读态）
 ---@field hidden integer|nil 1=软删除（留库不显示）
 ---@field read_state integer|nil 0=未读且可自动标记，1=已读，2=用户强制未读
+---@field top integer|nil 1=置顶（图书馆所有排序都排在最前）
 ---@field reader_prefs string|nil 全书排版偏好 JSON（仅本地）
 ---@field toc string|nil 目录缓存 JSON（仅本地）
 ---@field toc_fetched_at integer|nil 目录缓存时间
@@ -129,6 +130,7 @@ CREATE TABLE IF NOT EXISTS books (
   reader_prefs TEXT, toc TEXT, toc_fetched_at INTEGER NOT NULL DEFAULT 0,
   read_state INTEGER NOT NULL DEFAULT 0, meta TEXT,
   read_at INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0,
+  top INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (source_id, stable_id)
 );
 ]]) then return false end
@@ -148,6 +150,8 @@ CREATE TABLE IF NOT EXISTS books (
         { "read_at", "read_at INTEGER NOT NULL DEFAULT 0" },
         -- 软删除：书留在库里（元数据、进度、标注都在），默认不在书架显示，只在「软删除」筛选里列出
         { "hidden", "hidden INTEGER NOT NULL DEFAULT 0" },
+        -- 置顶：图书馆所有排序都把它排在最前；详情页「置顶」动作写它，书源可同步到平台
+        { "top", "top INTEGER NOT NULL DEFAULT 0" },
     }
     if columns then
         for i = 1, nrows do
@@ -632,11 +636,11 @@ function BookDB.pendingShelfAddIds(source_id)
 end
 
 local COLUMNS =
-    "source_id, stable_id, md5, title, authors, category, series, intro, cover, inserted_at, path, deleted, sync_status, read_state, meta, hidden"
+    "source_id, stable_id, md5, title, authors, category, series, intro, cover, inserted_at, path, deleted, sync_status, read_state, meta, hidden, top"
 
 --- rowexec 位置参数 → Book 表
 ---@return Book|nil
-local function rowToBook(source_id_r, stable_id_r, digest, title, authors, category, series, intro, cover, inserted_at, path, deleted, sync_status, read_state, meta, hidden)
+local function rowToBook(source_id_r, stable_id_r, digest, title, authors, category, series, intro, cover, inserted_at, path, deleted, sync_status, read_state, meta, hidden, top)
     if not source_id_r then
         return nil
     end
@@ -657,6 +661,7 @@ local function rowToBook(source_id_r, stable_id_r, digest, title, authors, categ
         sync_status = tonumber(sync_status) or 1,
         read_state = tonumber(read_state) or 0,
         hidden = tonumber(hidden) or 0,
+        top = tonumber(top) or 0,
         percent = 0,
         meta = meta and JSON.decode(meta) or nil,
     }
@@ -834,6 +839,17 @@ function BookDB.setRead(source_id, stable_id, is_read)
             -- progress_db 顶层 require 本模块，只能在这里延迟加载。
             and require("book.progress_db").markFinished(source_id, stable_id)
     end) == true
+end
+
+--- 置顶 / 取消置顶（本地态；详情页在书源实现了 shelfTopAsync 且在线时才顺带同步到平台）。
+---@param source_id string
+---@param stable_id string
+---@param is_top boolean
+---@return boolean
+function BookDB.setTop(source_id, stable_id, is_top)
+    return DB.exec([[UPDATE books SET top=?
+        WHERE source_id=? AND stable_id=?;]],
+        is_top and 1 or 0, source_id, stable_id) ~= nil
 end
 
 --- 自动标记已读；只允许更新从未被用户强制标为未读的书。
@@ -1222,13 +1238,14 @@ function BookDB.downloadedCountBySource(source_id, chapter_sources)
     return tonumber(DB.rowexec("SELECT COUNT(*) FROM books b WHERE " .. where .. ";", unpack(args))) or 0
 end
 
---- 软删除书架数（deleted=0 且 hidden=1）。
+--- 「软删除」筛选里的书数：软删除（hidden=1）+ 可恢复的书源墓碑（deleted=1，local/webdav 除外）。
 ---@param source_id string|string[]
 ---@return integer
 function BookDB.hiddenCountBySource(source_id)
     local where, args = DB.sourceClause("source_id", source_id)
-    return tonumber(DB.rowexec("SELECT COUNT(*) FROM books WHERE " .. where .. " AND deleted=0 AND hidden=1;",
-        unpack(args))) or 0
+    -- 与「软删除」筛选同口径：软删除 + 可恢复的书源墓碑（local/webdav 的墓碑归各自同步管，不计）。
+    return tonumber(DB.rowexec("SELECT COUNT(*) FROM books WHERE " .. where
+        .. " AND (hidden=1 OR (deleted=1 AND source_id<>'local'));", unpack(args))) or 0
 end
 
 --- 软删除 / 恢复：只改本地 hidden 列，不碰同步状态。

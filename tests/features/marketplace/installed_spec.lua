@@ -68,6 +68,22 @@ Assert.is_true(Catalog.isNewer("1.0.0-rc.1", "1.0.0-beta.9"))
 Assert.is_false(Catalog.isNewer("1.0.0+abc", "1.0.0"))
 Assert.is_false(Catalog.isNewer("2026.05.01", "2026.04.01"))
 Assert.is_false(Catalog.isNewer("2026.05", "2026.04"))
+-- catalog 的版本比较委托 utils.version：两边结论必须一致，stripV 也同源
+do
+    local Version = require("utils.version")
+    local samples = { "1.0.0", "v1.0.1", "V2.0", "1.2", "1.0.0-beta.1", "1.0.0-beta.2", "1.0.0-rc.1+build",
+        "0.0.0-dev", "2026.05.01", "unknown", "" }
+    for _i, remote in ipairs(samples) do
+        for _j, installed in ipairs(samples) do
+            Assert.eq(Catalog.isNewer(remote, installed), Version.compare(remote, installed) == 1,
+                remote .. " vs " .. installed)
+        end
+    end
+    Assert.is_true(Catalog.isNewer("v1.1.0", "V1.0.0"))
+    Assert.eq(Catalog.stripV("v1.2.3"), Version.stripV("v1.2.3"))
+    Assert.eq(Catalog.stripV(nil), "")
+    Assert.is_false(Catalog.isNewer(1.1, "1.0"), "非字符串不算更新")
+end
 
 -- release_asset 优先用于推断插件目录名
 Assert.eq(Installed.pluginDir({ repo = "koreader-my-repo", release_asset = "stats.koplugin-1.0.0.zip" }), "stats.koplugin")
@@ -160,6 +176,25 @@ for _idx, row in ipairs(nover_matched) do
 end
 Assert.not_nil(found_nover)
 Assert.eq(found_nover.local_plugin.version, "1.0")
+
+-- version.lua 兜底：_meta.lua 无版本时从插件自家 <module>/version.lua 读版本；
+-- 自更新换掉 version.lua 后重扫立即感知新版本，市场不再停留在「更新」。
+local selfupd = parent .. "/selfupd.koplugin"
+lfs.mkdir(selfupd)
+write_meta(selfupd, 'return { name = "selfupd", fullname = _("自更新插件") }\n')
+lfs.mkdir(selfupd .. "/selfupd")
+local function write_version(text)
+    local vf = io.open(selfupd .. "/selfupd/version.lua", "w")
+    vf:write(text)
+    vf:close()
+end
+write_version('local VERSION = "@VERSION@"\nif VERSION == "@VERSION@" then return "0.0.0-dev" end\nreturn VERSION\n')
+Assert.eq(Installed.index(selfupd)["selfupd.koplugin"].version, "0.0.0-dev", "源码占位态读到 dev 版本号，不算更新")
+write_version('local VERSION = "1.0.0"\nreturn VERSION\n')
+Assert.eq(Installed.index(selfupd)["selfupd.koplugin"].version, "1.0.0")
+Assert.is_false(Catalog.isNewer("1.0.0", Installed.index(selfupd)["selfupd.koplugin"].version))
+write_version('local VERSION = "1.10.0"\nreturn VERSION\n')
+Assert.eq(Installed.index(selfupd)["selfupd.koplugin"].version, "1.10.0", "自更新后重扫应读到新版本")
 
 -- 拒绝记录 book.koplugin
 local ok_res, err_res = Installed.remember({ uid = "x" }, "book.koplugin")

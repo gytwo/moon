@@ -213,7 +213,13 @@ end
 ---@param make fun(path: string): fun(report: function, done: function): table|nil
 ---@return fun(report: function, done: function): table
 local function withText(ui, make)
+    local doc = ui and ui.document
     return function(report, done)
+        -- 同 chapterTask：任务可能断网回 waiting 后才跑，换了书 extract 会读错文档。
+        if ui.document ~= doc then
+            done({ ok = false, stale = true, err = _("书籍已关闭或更换") })
+            return nil
+        end
         local inner, path_held
         local function drop()
             if path_held then
@@ -256,12 +262,18 @@ function UI.refresh(ui, identity)
     local key = taskKey(identity)
     if followRunning(key) or not ensureReady() then return end
     XrayDB.clearRemoved(identity.source_id, identity.stable_id)
+    local doc = ui.document
     require("workers.ui.task_dialog").start{
         key = key,
         kind = "ai",
         title = bookTitle(identity),
         restartable = true,
         run = function(report, done)
+            -- 断网回 waiting 后换了书就别再跑：comprehensive 读的是当前 document。
+            if ui.document ~= doc then
+                done({ ok = false, stale = true, err = _("书籍已关闭或更换") })
+                return
+            end
             report(_("正在重新生成 X-Ray…"))
             return require("features.xray.fetch").comprehensive(ui, identity, function(result, err)
                 done({ ok = result ~= nil, data = result, err = err })
@@ -296,7 +308,7 @@ function UI.scanBook(ui, identity)
             title = bookTitle(identity),
             restartable = true,
             run = withText(ui, function(path) return require("features.xray.fetch").scanBook(identity, path) end),
-            retryable = function() return true end,
+            retryable = function(result) return not (result and result.stale) end,
             on_done = function(result)
                 if not result.ok then
                     -- 中途段已落库时 progressed 为真：强调续跑，别说成「整次失败」。
@@ -348,12 +360,13 @@ function UI.resetBook(ui, identity)
     }:show()
 end
 
---- 本章（可选含下一章）里还没识别过的章：{ idx, text }。没有目录的书只有「整本」一份，章号记 0。
+--- 本章（可选含下一章）里还没识别过的章：{ idx, start_page, end_page }[]。没有目录的书只有「整本」一份，章号记 0。
+--- 只查目录与库判重（毫秒级），取字推迟到任务里时间片分批跑；章起止页在此拍快照，翻页不影响在跑的章。
 ---@param ui table ReaderUI
 ---@param identity BookIdentity
 ---@param with_next boolean
 ---@param force boolean|nil 已识别过的也重做
----@return { idx: integer, text: string }[]
+---@return { idx: integer, start_page: integer, end_page: integer }[]
 local function chapterJobs(ui, identity, with_next, force)
     local Session = require("reader.session")
     local snapshot = Session.current()
@@ -362,41 +375,63 @@ local function chapterJobs(ui, identity, with_next, force)
     for offset = 0, with_next and 1 or 0 do
         local chapter = idx and idx + offset or (offset == 0 and 0 or nil)
         if chapter and (force or not XrayDB.chapterDone(identity.source_id, identity.stable_id, chapter)) then
-            local text = require("reader.context").chapterText(ui, snapshot and snapshot.page or 0, offset)
-            if text then jobs[#jobs + 1] = { idx = chapter, text = text } end
+            local start_page, end_page = require("reader.context").chapterRange(ui, snapshot and snapshot.page or 0, offset)
+            if start_page then jobs[#jobs + 1] = { idx = chapter, start_page = start_page, end_page = end_page } end
         end
     end
     return jobs
 end
 
 --- 逐章识别的任务（ai 类，可重跑：做完的章记在 xray_chapter，重跑跳过）。
+--- 每章先在主线程时间片分批取字（批间让出输入，不挡翻页刷屏），取到再交 AI；
+--- 取不到字的章跳过，全部取不到按失败处理（可重试）。句柄始终指向当前阶段。
+--- ReaderUI 是复用实例：入队时拍下 document，任务排队 / 断网回 waiting 期间换了书，
+--- 旧页码区间会读到新书的正文并按旧身份落库——每章开跑前比对，不一致即止（不重试，重开书会重新入队）。
+---@param ui table ReaderUI
 ---@param identity BookIdentity
----@param jobs { idx: integer, text: string }[]
+---@param jobs { idx: integer, start_page: integer, end_page: integer }[]
 ---@param on_done fun(result: table)
 ---@return table
-local function chapterTask(identity, jobs, on_done)
+local function chapterTask(ui, identity, jobs, on_done)
     local finished = {}
+    local doc = ui and ui.document
     return {
         key = taskKey(identity),
         kind = "ai",
         title = bookTitle(identity),
         restartable = true,
-        retryable = function() return true end,
+        retryable = function(result) return not (result and result.stale) end,
         run = function(report, done)
-            local position, handle = 0, nil
+            local position, handle, marked = 0, nil, 0
             local function nextJob()
                 position = position + 1
                 while jobs[position] and finished[jobs[position].idx] do position = position + 1 end
                 local job = jobs[position]
-                if not job then done({ ok = true }); return end
+                if not job then
+                    done({ ok = marked > 0, err = marked > 0 and nil or _("取不到本章正文") })
+                    return
+                end
+                if ui.document ~= doc then
+                    -- 已完成的章落库了就算成功，剩下的等重开书再预取；一章没做则失败且不重试。
+                    if marked > 0 then
+                        done({ ok = true })
+                    else
+                        done({ ok = false, stale = true, err = _("书籍已关闭或更换") })
+                    end
+                    return
+                end
                 report(_("正在识别章节人物"), position - 1, #jobs)
-                handle = require("features.xray.fetch").chapter(identity, job.text, function(result, err)
-                    if not result then done({ ok = false, err = err }); return end
-                    XrayDB.markChapter(identity.source_id, identity.stable_id, job.idx)
-                    finished[job.idx] = true
-                    require("features.xray.marks").invalidate()
-                    refreshMainTab(main_holder)
-                    nextJob()
+                handle = require("reader.context").chapterTextAsync(ui, job.start_page, job.end_page, function(text)
+                    if not text then nextJob(); return end
+                    handle = require("features.xray.fetch").chapter(identity, text, function(result, err)
+                        if not result then done({ ok = false, err = err }); return end
+                        XrayDB.markChapter(identity.source_id, identity.stable_id, job.idx)
+                        finished[job.idx] = true
+                        marked = marked + 1
+                        require("features.xray.marks").invalidate()
+                        refreshMainTab(main_holder)
+                        nextJob()
+                    end)
                 end)
             end
             nextJob()
@@ -423,7 +458,7 @@ function UI.chapter(ui, identity)
         return
     end
     XrayDB.clearRemoved(identity.source_id, identity.stable_id)
-    require("workers.ui.task_dialog").start(chapterTask(identity, jobs, function(result)
+    require("workers.ui.task_dialog").start(chapterTask(ui, identity, jobs, function(result)
         if result.ok then
             info(_("本章 X-Ray 已更新"))
         else
@@ -432,8 +467,9 @@ function UI.chapter(ui, identity)
     end))
 end
 
---- 自动预取本章（with_next 时连下一章）的人物（翻页时由 init 的挂点调用）：静默入后台队列，不弹窗不提示。
---- 没网、没配 AI、同本书已有任务时返回 false（调用方下次翻页再试）；没有要做的章也算处理完，返回 true。
+--- 自动预取本章（with_next 时连下一章）的人物（翻页时由 init 的挂点调用）：
+--- 同步阶段只查目录与库判重（毫秒级），取字推迟到任务里时间片分批跑，不挡翻页刷屏。
+--- 没网、没配 AI、同本书已有任务时返回 false（调用方下次翻页再试）；已入队（或无事可做）返回 true。
 ---@param ui table ReaderUI
 ---@param with_next boolean
 ---@return boolean
@@ -444,9 +480,10 @@ function UI.prefetch(ui, with_next)
         or require("workers.tasks").get(taskKey(identity)) then
         return false
     end
+    if not ui or not ui.document then return true end
     local jobs = chapterJobs(ui, identity, with_next)
     if #jobs > 0 then
-        require("workers.tasks").enqueue(chapterTask(identity, jobs, function() end))
+        require("workers.tasks").enqueue(chapterTask(ui, identity, jobs, function() end))
     end
     return true
 end

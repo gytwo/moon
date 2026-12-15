@@ -128,6 +128,7 @@ do
                         { 1000 },
                         { 1 },
                         { "/cache/a.epub" },
+                        { 0 },
                         { 1 },
                     }, 1
                 end,
@@ -250,8 +251,8 @@ do
     Assert.is_true(calls[1].sql:find("LEFT JOIN pending_progress p", 1, true) ~= nil, "没进度的书也要计数")
     Assert.is_true(calls[1].sql:find("AND b.deleted=0", 1, true) ~= nil, "最近阅读只列在架书")
     Assert.is_nil(calls[1].sql:find("p.stable_id IS NOT NULL", 1, true), "卷行不靠「有进度」挤进列表")
-    Assert.is_true(calls[2].sql:find("ORDER BY MAX(COALESCE(p.updated_at, 0), b.read_at) DESC, b.inserted_at DESC", 1, true) ~= nil,
-        "按本机 / 云端最近阅读时间排，没读过的按加入时间")
+    Assert.is_true(calls[2].sql:find("ORDER BY b.top DESC, MAX(COALESCE(p.updated_at, 0), b.read_at) DESC, b.inserted_at DESC", 1, true) ~= nil,
+        "置顶优先，其后按本机 / 云端最近阅读时间排，没读过的按加入时间")
     -- 其它排序仍 LEFT JOIN + 只在架：按书名 / 加入时间排要列出全库。
     calls = {}
     Catalog.listBooks("local", { sort = "title" })
@@ -262,13 +263,13 @@ do
     Assert.is_true(calls[1].sql:find("LEFT JOIN pending_progress", 1, true) ~= nil)
     Assert.is_true(calls[1].sql:find("b.deleted=0", 1, true) ~= nil)
 
-    -- 软删除：默认隐藏，hidden 筛选只列软删除的书。
+    -- 软删除：默认只列在架未隐藏；hidden 筛选连同可恢复的书源墓碑一起列（#206），local/webdav 墓碑除外。
     calls = {}
     Catalog.listBooks("local", {})
-    Assert.is_true(calls[1].sql:find("b.hidden=0", 1, true) ~= nil)
+    Assert.is_true(calls[1].sql:find("b.deleted=0 AND b.hidden=0", 1, true) ~= nil)
     calls = {}
     Catalog.listBooks("local", { hidden = true })
-    Assert.is_true(calls[1].sql:find("b.hidden=1", 1, true) ~= nil)
+    Assert.is_true(calls[1].sql:find("(b.hidden=1 OR (b.deleted=1 AND b.source_id<>'local'))", 1, true) ~= nil)
 
     -- 书架缓存标记：只认声明 shelf_cache 的源给出的 mark，按行身份透传成 cache_mark。
     shelf_caps, shelf_projection = true, {

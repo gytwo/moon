@@ -487,7 +487,8 @@ local function listRow(result, index, shelves)
         inserted_at = tonumber(result[10][index]) or 0,
         read_state = tonumber(result[11][index]) or 0,
         path = result[12][index],
-        downloaded = tonumber(result[13][index]) == 1,
+        top = tonumber(result[13][index]) or 0,
+        downloaded = tonumber(result[14][index]) == 1,
         cache_mark = cachedMark(shelves, result[1][index], result[2][index]),
         deleted = 0,
     }
@@ -510,8 +511,13 @@ function Catalog.listBooks(source_id, opts)
     -- 所有排序都只列在架书。「最近阅读」只是排序，不是「有进度的都算」：
     -- 卷行（Kavita seriesId:chapterId）是进度身份、不是书架成员，它的最近阅读时间由
     -- 源写在容器行上（Kavita 系列行），列表里出现的是系列（点开再选卷）。
-    where = where .. " AND b.deleted=0"
-    where = where .. (opts.hidden and " AND b.hidden=1" or " AND b.hidden=0")
+    if opts.hidden then
+        -- 软删除筛选：连同可恢复的书源墓碑（deleted=1）一起列出，删掉的书能从详情恢复（#206）；
+        -- local / webdav 的墓碑归各自同步流程管，不在这里列。
+        where = where .. " AND (b.hidden=1 OR (b.deleted=1 AND b.source_id<>'local'))"
+    else
+        where = where .. " AND b.deleted=0 AND b.hidden=0"
+    end
     if type(opts.source_id) == "string" and opts.source_id ~= "" then
         where = where .. " AND b.source_id=?"
         args[#args + 1] = opts.source_id
@@ -607,11 +613,12 @@ function Catalog.listBooks(source_id, opts)
             return {}, 0
         end
     end
+    -- 置顶的书永远排最前（b.top DESC 打头），其余按所选排序。
     local sort_sql = {
-        title = "COALESCE(b.title, '') COLLATE NOCASE %s, b.stable_id ASC",
-        author = "COALESCE(b.authors, '') COLLATE NOCASE %s, COALESCE(b.title, '') COLLATE NOCASE %s, b.stable_id ASC",
-        recent_read = "MAX(COALESCE(p.updated_at, 0), b.read_at) DESC, b.inserted_at DESC, b.stable_id ASC",
-        recent_added = "b.inserted_at DESC, b.stable_id ASC",
+        title = "b.top DESC, COALESCE(b.title, '') COLLATE NOCASE %s, b.stable_id ASC",
+        author = "b.top DESC, COALESCE(b.authors, '') COLLATE NOCASE %s, COALESCE(b.title, '') COLLATE NOCASE %s, b.stable_id ASC",
+        recent_read = "b.top DESC, MAX(COALESCE(p.updated_at, 0), b.read_at) DESC, b.inserted_at DESC, b.stable_id ASC",
+        recent_added = "b.top DESC, b.inserted_at DESC, b.stable_id ASC",
     }
     local order = opts.random and "RANDOM()" or (sort_sql[opts.sort] or sort_sql.recent_added)
         :gsub("%%s", opts.sort_desc and "DESC" or "ASC")
@@ -621,7 +628,7 @@ function Catalog.listBooks(source_id, opts)
     local sel = [[SELECT b.source_id, b.stable_id, b.title, b.authors,
                         COALESCE(p.fraction * 100, 0),
                         b.category, b.series, b.intro, b.cover, b.inserted_at,
-                        b.read_state, b.path, ]] .. downloaded .. [[
+                        b.read_state, b.path, b.top, ]] .. downloaded .. [[
                    FROM books b]] .. join .. [[
                    WHERE ]] .. where .. " ORDER BY " .. order
     for _idx, v in ipairs(args) do sel_args[#sel_args + 1] = v end

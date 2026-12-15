@@ -30,6 +30,7 @@ local ACTIONS = {
     cl_upload_book = "cloudLibraryUploadBook",
     read = "toggleRead",
     unread = "toggleRead",
+    top = "toggleTop",
     clear_cache = "clearCache",
     restore = "restore",
     delete = "deleteBook",
