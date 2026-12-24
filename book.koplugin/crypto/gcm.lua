@@ -127,6 +127,7 @@ function Gcm.decrypt(key, iv, aad, sealed)
     return table.concat(plain)
 end
 
+--- 外部书源插件 API（勿因主仓无调用而删除）：番茄漫画 comic.lua 用它解页图。
 --- 只解 CTR 流、不校验标签：96 位 IV 的 GCM 密文就是从计数器 2 起的 CTR 流。
 --- 用于番茄漫画页图（几百 KB 一张），纯 Lua 的 GHASH 在墨水屏上太慢；图片的完整性由后续按文件头识别图片兜底。
 ---@param key string
